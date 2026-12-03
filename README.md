@@ -1,5 +1,78 @@
 # AWJimage
 
+<p align="center">
+  <a href="https://huahua-technophile.github.io/AWJimage/">
+    <img src="docs/showcase/banner.jpg" width="1160" alt="AWJimage，暗色工作台上叠放着四张山林照片样张">
+  </a>
+</p>
+
+[项目介绍](https://huahua-technophile.github.io/AWJimage/) · [下载](#下载与校验) · [试跑](#先用一张图跑通) · [源码](#源码导览) · [English](README.en.md)
+
+AWJimage 是 [Dominic485649](https://github.com/Dominic485649) 维护的批量图片转换工具。要准备一批网站图片，可以先在图形界面试一张 WebP。要重复同一套选项，可以把命令行参数记进脚本。这个仓库是 HuaHua-Technophile 名下的分支，[VERSION](VERSION) 为 **1.0.10**。桌面发行包由上游发布。
+
+横幅是生成的山景样张插画，用于展示一组待处理的照片。插画不表示界面、编码对照或测试结果。
+
+## 下载与校验
+
+新装时从[上游最新发行版](https://github.com/Dominic485649/AWJimage/releases/latest)选包。下表固定在 **1.3.7**，这是 2026-12-03 核验到的上游正式版。软件升级时，按新版发布页重新核对 CPU 要求和校验值。
+
+| 用途 | 1.3.7 文件 | 上游构建要求 |
+| --- | --- | --- |
+| Windows 桌面应用 | [AWJ_Win.7z](https://github.com/Dominic485649/AWJimage/releases/download/1.3.7/AWJ_Win.7z) | Windows x64，CPU 支持 AVX2 |
+| Linux 桌面应用 | [AWJ_Linux.7z](https://github.com/Dominic485649/AWJimage/releases/download/1.3.7/AWJ_Linux.7z) | Linux x86-64-v3 |
+| 集成 SDK 或查看当版源码 | [1.3.7 文件列表](https://github.com/Dominic485649/AWJimage/releases/tag/1.3.7) | 发布页另列 Windows、Linux、HarmonyOS SDK 与源码归档 |
+
+在下载目录执行适合本机的命令，再与 1.3.7 的 [SHA256SUMS](https://github.com/Dominic485649/AWJimage/releases/download/1.3.7/SHA256SUMS) 中同名文件那一行比对。不要拿新版归档与旧版清单核对。
+
+~~~powershell
+Get-FileHash -Algorithm SHA256 .\AWJ_Win.7z
+~~~
+
+~~~sh
+sha256sum AWJ_Linux.7z
+~~~
+
+[本分支发行页](https://github.com/HuaHua-Technophile/AWJimage/releases)当前没有发布包。若要复现本仓库的实现，使用[分支构建说明](#构建)。[上游 1.0.6](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.6) 和 [1.0.7](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.7) 是预发行版，下方保留了与它们对应的旧记录。
+
+## 先用一张图跑通
+
+1. **用 Studio 看队列。** 运行本分支构建出的应用，在 Studio 中选一张有代表性的图，确认输出格式和目录。转换结束后可以在队列里查看结果。批量处理时，可再导入文件夹。
+2. **用命令行记录设置。** 以下选项已在本分支源码中核对。在能找到 AWJ 程序的终端执行，先选一个单独的输出目录。Windows 旧版归档的终端入口另见 [CLI 示例](#cli-示例)。
+3. **在接收端打开结果。** 上传端可能允许 WebP，但最终浏览器或下游工具也要能读。先检查一张输出，再把同样的参数用在整批文件上。
+
+~~~sh
+AWJ -i input.png -o output --format webp
+~~~
+
+`-o output` 指定输出目录。以上命令会生成 `output/input.webp`，原图仍在原处。
+
+| 输出 | 怎么选 |
+| --- | --- |
+| AVIF | 接收端支持 AVIF 时再试。分支记录了 AOM、svt-av1-hdr 与实验性的 zenrav1e。 |
+| WebP | 给支持 WebP 的网页或服务准备图时，可用上面的命令试转换。 |
+| JPEG XL | 在工作流双方明确支持 .jxl 时使用，交付前用对方的浏览工具检查。 |
+| JPEG | 需要交付 .jpg 时可看 JPGLI。这条编码路径仍输出 JPEG 兼容位流。 |
+
+如果你看的是质量评估结果，再读[视觉指标说明](#visual_quality-gpu-指标路径)。这里的 GPU 指标用于比较图片。最终编码格式以实际转换选项为准。
+
+## 源码导览
+
+| 想查什么 | 从哪里读 |
+| --- | --- |
+| Studio 的界面和桌面入口 | [ui/awj_studio.slint](ui/awj_studio.slint) · [src/ui/main.cpp](src/ui/main.cpp) |
+| 命令行入口与参数 | [src/cli/main.cpp](src/cli/main.cpp) · [src/app/config.ixx](src/app/config.ixx) |
+| 转换流程与格式实现 | [src/app/pipeline.ixx](src/app/pipeline.ixx) · [src/codecs](src/codecs/) |
+| 视觉质量搜索 | [src/core/visual_quality.ixx](src/core/visual_quality.ixx) |
+| 本机编译与验证 | [CMakePresets.json](CMakePresets.json) · [构建说明](#构建) · [测试记录](#测试) |
+
+[上游源码](https://github.com/Dominic485649/AWJimage) · [本分支许可证](LICENSE) · [第三方许可说明](THIRD_PARTY_NOTICES.txt)
+
+---
+
+## 分支技术记录
+
+> 下文保留本分支的原 README。旧版下载建议和历史基准按当时版本阅读。安装现行版本时请参照上面的[下载与校验](#下载与校验)。
+
 English: [README.en.md](README.en.md)
 
 普通用户推荐：[GitHub Release 1.0.6](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.6)。当前测试 prerelease [1.0.7](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.7) 与 1.0.6 功能完全一致，仅用于 1.0.6→1.0.7 的归档自动更新测试。
