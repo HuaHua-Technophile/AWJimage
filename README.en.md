@@ -1,5 +1,39 @@
 # AWJimage
 
+<p align="center">
+  <a href="https://huahua-technophile.github.io/AWJimage/"><img src="docs/showcase/banner.jpg" alt="Generated illustration of four woodland photographs stacked on a dark worktable" width="1160"></a>
+</p>
+
+**Convert one image before you queue an entire folder.** AWJimage converts batches on Windows and Linux. Try a sample in Studio or repeat the conversion with the CLI. Maintained by [Dominic485649](https://github.com/Dominic485649).
+
+<p align="center">
+  <a href="#downloads">⬇️&nbsp;Downloads</a>
+  · <a href="#first-conversion">🧪&nbsp;Sample</a>
+</p>
+
+<p align="center">
+  <a href="#build">🧰&nbsp;Build</a>
+  · <a href="README.md">📘&nbsp;简体中文</a>
+</p>
+
+## Downloads
+
+This repository is HuaHua-Technophile's source fork. Its [VERSION](VERSION) is **1.0.10**. For a desktop package, visit the [upstream release page](https://github.com/Dominic485649/AWJimage/releases/latest) and use the archive and SHA-256 checksum from the same release. The technical notes below record the older 1.0.6 and 1.0.7 builds.
+
+## First conversion
+
+With a build from this fork on your PATH, run the following from a folder containing `input.png`:
+
+~~~sh
+AWJ -i input.png -o output --format webp
+~~~
+
+The original stays where it is. AWJ writes `output/input.webp`. Open the result in the browser or application that will receive it before processing the rest of the folder.
+
+The banner is an illustration of a batch of photos. Project code and third-party terms are documented in the [license](LICENSE) and [notices](THIRD_PARTY_NOTICES.txt).
+
+## Archived technical notes
+
 Chinese: [README.md](README.md)
 
 Recommended for normal users: [GitHub Release 1.0.6](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.6). The current test prerelease, [1.0.7](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.7), is functionally identical to 1.0.6 and exists only for the 1.0.6→1.0.7 archive auto-update test.

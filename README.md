@@ -6,11 +6,23 @@
   </a>
 </p>
 
-[项目介绍](https://huahua-technophile.github.io/AWJimage/) · [下载](#下载与校验) · [试跑](#先用一张图跑通) · [源码](#源码导览) · [English](README.en.md)
+**从一张样片试起，再转整个文件夹。** AWJimage 是 [Dominic485649](https://github.com/Dominic485649) 维护的 Windows / Linux 批量图片转换工具，提供桌面 Studio 和命令行。
 
-AWJimage 是 [Dominic485649](https://github.com/Dominic485649) 维护的批量图片转换工具。要准备一批网站图片，可以先在图形界面试一张 WebP。要重复同一套选项，可以把命令行参数记进脚本。这个仓库是 HuaHua-Technophile 名下的分支，[VERSION](VERSION) 为 **1.0.10**。桌面发行包由上游发布。
+<p align="center">
+  <a href="#下载与校验">⬇️&nbsp;下载</a>
+  · <a href="#先用一张图跑通">🧪&nbsp;试跑</a>
+  · <a href="#源码导览">🧰&nbsp;源码</a>
+</p>
 
-横幅是生成的山景样张插画，用于展示一组待处理的照片。插画不表示界面、编码对照或测试结果。
+<p align="center">
+  <a href="https://huahua-technophile.github.io/AWJimage/">项目图文介绍</a>
+  · <a href="README.en.md">📘 English</a>
+</p>
+
+> [!TIP]
+> 给网页准备一批照片时，可以先挑一张有文字或细小纹理的 PNG，转成 WebP，在最终浏览器打开看一眼。确认输出目录、格式和效果以后，再沿用这组设置批量处理。
+
+这里是 HuaHua-Technophile 名下的源码分支，[VERSION](VERSION) 为 **1.0.10**。桌面安装包由上游发布。首图是生成插画，四张山景用来表现待处理的一组照片。
 
 ## 下载与校验
 
