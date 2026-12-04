@@ -1,10 +1,8 @@
-# AWJimage
+<a name="awjimage"></a>
 
-<p align="center">
-  <a href="https://huahua-technophile.github.io/AWJimage/"><img src="docs/showcase/banner.jpg" alt="Generated illustration of four woodland photographs stacked on a dark worktable" width="1160"></a>
-</p>
+# 🖼️ AWJimage
 
-**Convert one image before you queue an entire folder.** AWJimage converts batches on Windows and Linux. Try a sample in Studio or repeat the conversion with the CLI. Maintained by [Dominic485649](https://github.com/Dominic485649).
+**Convert one image before you queue an entire folder.** AWJimage converts batches on Windows and Linux. Try a sample in Studio or repeat the conversion with the CLI. It supports AVIF, WebP, JPEG XL and JPEG. Maintained by [Dominic485649](https://github.com/Dominic485649).
 
 <p align="center">
   <a href="#downloads">⬇️&nbsp;Downloads</a>
@@ -16,11 +14,21 @@
   · <a href="README.md">📘&nbsp;简体中文</a>
 </p>
 
-## Downloads
+<p align="center">
+  <a href="https://huahua-technophile.github.io/AWJimage/"><img src="docs/showcase/banner.jpg" alt="Generated illustration of four woodland photographs stacked on a dark worktable" width="1160"></a>
+</p>
+
+<a name="downloads"></a>
+
+## ⬇️ Downloads
 
 This repository is HuaHua-Technophile's source fork. Its [VERSION](VERSION) is **1.0.10**. For a desktop package, visit the [upstream release page](https://github.com/Dominic485649/AWJimage/releases/latest) and use the archive and SHA-256 checksum from the same release. The technical notes below record the older 1.0.6 and 1.0.7 builds.
 
-## First conversion
+<a name="first-conversion"></a>
+
+## 🧪 First conversion
+
+[![One-file conversion map: start with input.png, use Studio or CLI, then check output/input.webp](docs/showcase/conversion-path.png)](docs/showcase/conversion-path.png)
 
 With a build from this fork on your PATH, run the following from a folder containing `input.png`:
 
@@ -32,7 +40,9 @@ The original stays where it is. AWJ writes `output/input.webp`. Open the result 
 
 The banner is an illustration of a batch of photos. Project code and third-party terms are documented in the [license](LICENSE) and [notices](THIRD_PARTY_NOTICES.txt).
 
-## Archived technical notes
+<a name="archived-technical-notes"></a>
+
+## 📚 Archived technical notes
 
 Chinese: [README.md](README.md)
 
@@ -49,7 +59,9 @@ The built-in ImageMagick/MagickWand backend has been removed. Magick and ffmpeg 
 
 Linux keeps one ELF `AWJ` for both Slint UI and CLI. Visual-quality GPU metrics use Vulkan and fall back to CPU on failure, tiny images, or resource limits. WIC, JXR, `AWJ.com`, and Windows registry shell integration remain Windows-only. Linux hides WIC fallback UI and provides user-level Nautilus Scripts plus Thunar UCA actions without sudo.
 
-## 1.0.6 GitHub release archives
+<a name="106-github-release-archives"></a>
+
+## 📦 1.0.6 GitHub release archives
 
 Download the platform-matched archive from [GitHub Release 1.0.6](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.6). 1.0.6 has only these two custom assets, and the archives deliberately do not mix platform binaries:
 
@@ -60,7 +72,9 @@ Download the platform-matched archive from [GitHub Release 1.0.6](https://github
 
 Both use 7-Zip LZMA2 at maximum compression with one compression thread (`-t7z -m0=lzma2 -mx=9 -mmt=1 -mf=off`) and were checked with `7z t` before upload. `-mf=off` prevents the automatic BCJ2 filter for `.exe` files so the method stays LZMA2. From 1.0.6, `AWJ_Linux.7z` must be packaged and freshly extracted on a native Linux filesystem so `AWJ` retains its executable bit; Windows only rechecks archive content and hashes.
 
-## Build
+<a name="build"></a>
+
+## 🛠️ Build
 
 Windows (MSVC):
 
@@ -112,13 +126,17 @@ From 1.0.9, the public `AWJ_Win.7z` package is an exact flat four-file archive c
 
 Versioning is controlled by the root `VERSION` file. A real release must use an Ed25519 seed stored outside the repository and compile the matching public key into the client. Never commit the seed, copy it into the output directory, or print it in logs. The actual 1.0.4+ archive, signing, and GitHub publication steps are maintained in [docs/release.en.md](docs/release.en.md).
 
-## Automatic updates
+<a name="automatic-updates"></a>
+
+## 🔄 Automatic updates
 
 From 1.0.6, clients first use a `update-keyring-v1.json` verified by at least two of three compiled roots to choose a non-revoked release key, then verify v1/v2 manifests carrying `key_id`, monotonic sequence, `issued_at`, and `expires_at`. Each document type persists its last verified sequence and raw SHA-256 beside the executable with an inter-process lock, flush, and atomic replace; damaged state, rollback, and changed bytes at one sequence fail closed. Windows and writable Linux installs still stage on the same volume, atomically replace, health-check, and roll back; unwritable Linux installs open the Release page without silent elevation.
 
 Legacy schema-1 `update-manifest.json` remains only for the local Windows 1.0.3→1.0.5 bridge; 1.0.5 is not a v2 candidate. See [update signing and key rotation](docs/update-security.en.md) for custody, expiry, revocation, and rotation.
 
-## CLI
+<a name="cli"></a>
+
+## ⌨️ CLI
 
 Run `AWJ` with no arguments for Studio; CLI arguments select command-line conversion. Windows may use the sibling `AWJ.com` shim, while Linux runs the single `AWJ` ELF.
 
@@ -137,7 +155,9 @@ Windows CLI can consume one piped WGC HDR frame: `capture-tool | AWJ --stdin-wgc
 
 The Studio queue snapshots output format, user preset, metadata removal, and the three Windows timestamp choices at Start. It defaults to AVIF, retaining metadata, and no timestamps. Queue choices are independent from the Parameters editor and context-menu settings; the editor only switches among five format parameter groups, and a user preset must be selected explicitly in the queue.
 
-## visual_quality GPU metrics
+<a name="visual_quality-gpu-metrics"></a>
+
+## 🔍 visual_quality GPU metrics
 
 `--visual-quality` 1..99 repeatedly encodes candidates, decodes them from memory, and scores visual metrics. Default `--visual-quality-gpu` accelerates the metrics path only:
 
@@ -146,7 +166,9 @@ The Studio queue snapshots output format, user preset, metadata removal, and the
 
 Candidate encode/decode and final encoded-bytes selection remain native CPU pipelines. This is not end-to-end GPU transcoding. Failures fall back to CPU and are recorded as `cpu-fallback`.
 
-## Large-image mode
+<a name="large-image-mode"></a>
+
+## 🔎 Large-image mode
 
 AVIF inputs over the single-image limits (AOM 65536 edge / `2^30` pixels; SVT 16384×8704) enter the automatic large-image chain:
 
@@ -164,7 +186,9 @@ CLI session unlock (not written to `AWJ.jsonc`):
 
 Studio auto threading reserves 4 logical threads at >=12, 2 at 5-11, and 1 at 2-4; a single-thread system still uses 1. Automatic memory uses the smaller of 80% of total memory and 50% of currently available memory, falling back to the available source when only one is readable.
 
-## Reproducible benchmark
+<a name="reproducible-benchmark"></a>
+
+## 📊 Reproducible benchmark
 
 The current Windows benchmark is CLI-only and uses the 613-file `D:\图片\benchmark\test` directory. It measures AWJ's default AVIF behavior and a strict ffmpeg comparison:
 
@@ -207,13 +231,17 @@ AWJ's summed `decode / prepare / encode / write` stage median/P95 values are 37.
 
 This is an end-to-end CLI comparison, not a same-libaom-build microbenchmark, and it does not establish equal visual quality. The tools use different AOM versions, build options, and decode/color-conversion front ends. Fixed AWJ-then-ffmpeg order can give AWJ a lower initial temperature and ffmpeg a filesystem-cache advantage. These results describe only this machine and protocol; they do not attribute the difference to AWJ glue code or any AOM parameter.
 
-## Studio and verification
+<a name="studio-and-verification"></a>
+
+## 🪟 Studio and verification
 
 Custom combos, buttons, navigation, and queue menus expose keyboard focus and accessibility metadata. The queue shows pending/running/success/failure counts, failed-only filtering, retry, and complete item details including paths, error text, encoder threads, and stage timings. The font list remains limited to ten visible rows with wheel and scrollbar support and no search/manual entry.
 
 `scripts/cli-worker-smoke.ps1` launches no UI. It validates the real CLI manifest ITEM/DETAIL stream, a failed-item retry manifest, named-event cancellation, and Job Object force termination. A small headless Slint component test covers navigation, keyboard input, font scrolling, light/dark state, 820x560, and 100%/150%/200% scale. 0.10.4 Windows MSVC Release passes 31/31 tests; the 55,614,152-byte Linux GCC 16.1 Release passes 16/16 and has no dynamic `libstdc++`/`libgcc_s` dependency.
 
-## Platform notes
+<a name="platform-notes"></a>
+
+## 💻 Platform notes
 
 | Feature | Windows | Linux |
 | --- | --- | --- |
@@ -227,7 +255,9 @@ Animated or multi-image WebP/GIF/APNG/JXL/TIFF/AVIF, Windows WIC inputs, and JPE
 
 Windows Explorer multi-selection launches are coalesced into one shell window and one queue. The shell window offers graceful cancellation and force termination; closing either UI terminates active work first.
 
-## Docs
+<a name="docs"></a>
+
+## 📖 Docs
 
 - Chinese migration notes: [docs/cpp-port.md](docs/cpp-port.md)
 - English migration notes: [docs/cpp-port.en.md](docs/cpp-port.en.md)

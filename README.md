@@ -1,4 +1,18 @@
-# AWJimage
+<a name="awjimage"></a>
+
+# 🖼️ AWJimage
+
+**从一张样片试起，再转整个文件夹。** AWJimage 是 [Dominic485649](https://github.com/Dominic485649) 维护的 Windows / Linux 批量图片转换工具，提供桌面 Studio 和命令行。支持 AVIF、WebP、JPEG XL 和 JPEG。
+
+<p align="center">
+  <a href="#下载与校验">⬇️&nbsp;下载</a>
+  · <a href="#先用一张图跑通">🧪&nbsp;试跑</a>
+</p>
+
+<p align="center">
+  <a href="#源码导览">🧰&nbsp;源码</a>
+  · <a href="README.en.md">📘&nbsp;English</a>
+</p>
 
 <p align="center">
   <a href="https://huahua-technophile.github.io/AWJimage/">
@@ -6,25 +20,14 @@
   </a>
 </p>
 
-**从一张样片试起，再转整个文件夹。** AWJimage 是 [Dominic485649](https://github.com/Dominic485649) 维护的 Windows / Linux 批量图片转换工具，提供桌面 Studio 和命令行。
-
-<p align="center">
-  <a href="#下载与校验">⬇️&nbsp;下载</a>
-  · <a href="#先用一张图跑通">🧪&nbsp;试跑</a>
-  · <a href="#源码导览">🧰&nbsp;源码</a>
-</p>
-
-<p align="center">
-  <a href="https://huahua-technophile.github.io/AWJimage/">项目图文介绍</a>
-  · <a href="README.en.md">📘 English</a>
-</p>
-
 > [!TIP]
 > 给网页准备一批照片时，可以先挑一张有文字或细小纹理的 PNG，转成 WebP，在最终浏览器打开看一眼。确认输出目录、格式和效果以后，再沿用这组设置批量处理。
 
 这里是 HuaHua-Technophile 名下的源码分支，[VERSION](VERSION) 为 **1.0.10**。桌面安装包由上游发布。首图是生成插画，四张山景用来表现待处理的一组照片。
 
-## 下载与校验
+<a name="下载与校验"></a>
+
+## ⬇️ 下载与校验
 
 新装时从[上游最新发行版](https://github.com/Dominic485649/AWJimage/releases/latest)选包。下表固定在 **1.3.7**，这是 2026-12-03 核验到的上游正式版。软件升级时，按新版发布页重新核对 CPU 要求和校验值。
 
@@ -46,7 +49,13 @@ sha256sum AWJ_Linux.7z
 
 [本分支发行页](https://github.com/HuaHua-Technophile/AWJimage/releases)当前没有发布包。若要复现本仓库的实现，使用[分支构建说明](#构建)。[上游 1.0.6](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.6) 和 [1.0.7](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.7) 是预发行版，下方保留了与它们对应的旧记录。
 
-## 先用一张图跑通
+<a name="先用一张图跑通"></a>
+
+## 🧪 先用一张图跑通
+
+[![单图转换流程，输入 input.png，经由 Studio 或 CLI 转换，再打开 output/input.webp 检查](docs/showcase/conversion-path.png)](docs/showcase/conversion-path.png)
+
+从一张样片选定输出目录和格式，在接收端确认能打开，再沿用同一组设置批量转换。
 
 1. **用 Studio 看队列。** 运行本分支构建出的应用，在 Studio 中选一张有代表性的图，确认输出格式和目录。转换结束后可以在队列里查看结果。批量处理时，可再导入文件夹。
 2. **用命令行记录设置。** 以下选项已在本分支源码中核对。在能找到 AWJ 程序的终端执行，先选一个单独的输出目录。Windows 旧版归档的终端入口另见 [CLI 示例](#cli-示例)。
@@ -67,7 +76,9 @@ AWJ -i input.png -o output --format webp
 
 如果你看的是质量评估结果，再读[视觉指标说明](#visual_quality-gpu-指标路径)。这里的 GPU 指标用于比较图片。最终编码格式以实际转换选项为准。
 
-## 源码导览
+<a name="源码导览"></a>
+
+## 🧭 源码导览
 
 | 想查什么 | 从哪里读 |
 | --- | --- |
@@ -81,7 +92,9 @@ AWJ -i input.png -o output --format webp
 
 ---
 
-## 分支技术记录
+<a name="分支技术记录"></a>
+
+## 📚 分支技术记录
 
 > 下文保留本分支的原 README。旧版下载建议和历史基准按当时版本阅读。安装现行版本时请参照上面的[下载与校验](#下载与校验)。
 
@@ -100,7 +113,9 @@ AWJimage 是一个 C++23 / Slint 批量图片转换工具。Windows 与 Linux �
 
 Linux 首版保留 Slint UI 与 CLI 共用单个 ELF `AWJ`；visual_quality GPU 指标路径使用 Vulkan，失败、小图或资源超限时自动回退 CPU。WIC、JXR、`AWJ.com` shim 和 Windows 注册表 shell 集成仅限 Windows；Linux 上 WIC 兜底会被忽略并在界面中隐藏。Linux 右键入口使用用户级 Nautilus Scripts 与 Thunar UCA，不需要 sudo。
 
-## 1.0.6 GitHub 发行包
+<a name="106-github-发行包"></a>
+
+## 📦 1.0.6 GitHub 发行包
 
 从 [GitHub Release 1.0.6](https://github.com/Dominic485649/AWJimage/releases/tag/1.0.6) 下载与系统匹配的归档；1.0.6 的自定义资产只有这两个包，且不混装跨平台二进制：
 
@@ -117,7 +132,9 @@ Linux 首版保留 Slint UI 与 CLI 共用单个 ELF `AWJ`；visual_quality GPU 
 
 [FFmpegPictureUI](https://github.com/luoye-cpu/ffmpegPictureUI)
 
-## 构建
+<a name="构建"></a>
+
+## 🛠️ 构建
 
 Windows 推荐使用 MSVC 预设：
 
@@ -169,7 +186,9 @@ Windows 脚本会配置 native 依赖并清理 Release 输出目录。1.0.9 起�
 
 版本号由仓库根目录的 `VERSION` 文件控制，`CMakeLists.txt` 构建时自动读取，`scripts/Update-VcpkgVersion.ps1` 可同步到 `vcpkg.json`。正式发布必须使用仓库外保存的 Ed25519 seed，并将匹配的公钥编入客户端；私钥/seed 不得提交、复制到产物目录或写入日志。1.0.4+ 的实际归档、签名和 GitHub 发布步骤以 [docs/release.md](docs/release.md) 为准。
 
-## 自动更新
+<a name="自动更新"></a>
+
+## 🔄 自动更新
 
 1.0.6 起，客户端先用三把编译 root 中至少两把验证的 `update-keyring-v1.json` 选择未撤销 release key，再验签带 `key_id`、递增 sequence、`issued_at` 和 `expires_at` 的 v1/v2 manifest。三类文档各自把最后已验签 sequence 和原始 SHA-256 以跨进程锁、刷盘、原子替换持久化到可执行文件同目录；状态损坏、回退或同 sequence 改写均 fail-closed。Windows 与可写 Linux 安装目录继续在同卷 staging 中原子替换、健康检查和回滚；不可写 Linux 安装目录只打开 Release 页面，不静默提权。
 
@@ -181,13 +200,17 @@ Windows 脚本会配置 native 依赖并清理 Release 输出目录。1.0.9 起�
 
 构建 visual_quality GPU 指标路径时，Windows 使用 Windows SDK `fxc.exe` 预编译 Direct3D 11 shader；Linux 使用 vcpkg `directx-dxc` 生成 Vulkan SPIR-V。shader 会内嵌进程序，最终用户运行 Release 不需要 shader sidecar。
 
-## visual_quality GPU 指标路径
+<a name="visual_quality-gpu-指标路径"></a>
+
+## 🔍 visual_quality GPU 指标路径
 
 `--visual-quality` 的 1..99 自动搜索会重复编码候选、从内存解码候选并计算视觉指标。默认启用的 `--visual-quality-gpu` 加速的是指标分析路径：Windows 走 Direct3D 11 compute shader，Linux 走 Vulkan compute shader，负责 luma、GMSD、MS-SSIM 和 MS-SSIM downsample。候选 codec 编码/解码、候选选择和最终 encoded bytes 返回仍是 native CPU memory pipeline；这不是端到端 GPU 转码。
 
 GPU 不可用、小图低于收益阈值、资源超限或 GPU readback/shader 创建失败时会自动回退 CPU。启用 `--summary` 或 `--log` 后，可通过 `visual_quality_gpu_requested`、`visual_quality_gpu_used`、`visual_quality_gpu_path`、`visual_quality_gpu_fallback_reason`、`visual_quality_gpu_fallback_count` 以及各阶段耗时判断实际路径。
 
-## CLI 示例
+<a name="cli-示例"></a>
+
+## ⌨️ CLI 示例
 
 Windows 命令行建议直接输入 `AWJ ...`；终端中会优先使用同目录的 `AWJ.com` shim，并转发到 `AWJ.exe`，从而保留等待、stdout/stderr 和退出码。Linux 直接运行单个 ELF `AWJ`，没有 `AWJ.com`。无参数启动 Slint Studio，带 CLI 参数进入命令行转换。
 
@@ -240,7 +263,9 @@ SoftComboBox、SoftButton、左侧导航与队列右键菜单提供 Tab 焦点�
 
 Windows Explorer 多选图片或文件夹后执行同一个 AWJ 右键命令时，启动请求会合并到一个右键窗口和同一队列。右键窗口提供普通取消与强制终止；本体和右键窗口点击右上角关闭时会先终止活动任务。
 
-## 基准测试
+<a name="基准测试"></a>
+
+## 📊 基准测试
 
 当前 Windows 基准只测试 CLI，使用 `D:\图片\benchmark\test` 的 613 个文件。当前脚本测量 AWJ 默认 AVIF 行为和严格的 ffmpeg 对照；运行命令：
 
@@ -289,7 +314,9 @@ AWJ 的 `--visual-quality` 选项通过 IQA 算法自动搜索最优编码参数
 
 该混合算法兼顾稳定性与速度，在以 3–4 倍于普通编码的时间消耗下，能为指定批次找到同视觉质量下的最小体积。`--visual-quality-gpu` 在 Windows 使用 Direct3D 11、在 Linux 使用 Vulkan 加速 luma、GMSD、MS-SSIM 及 MS-SSIM downsample 计算路径；GPU 不可用或小图低于收益阈值时自动回退 CPU。
 
-## 测试
+<a name="测试"></a>
+
+## ✅ 测试
 
 普通构建/验证只构建面向平台的发布目标：Windows 为 AWJ 和 AWJ-com，Linux 为 AWJ，不构建测试可执行文件。只有明确需要测试验证时，才单独构建测试目标并运行：
 
