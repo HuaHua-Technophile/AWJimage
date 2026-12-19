@@ -1,13 +1,9 @@
 {
   "name": "awjimage",
-  "version": "1.0.10",
+  "version": "1.5.1",
   "dependencies": [
     "aom",
     "dav1d",
-    {
-      "name": "directx-dxc",
-      "platform": "!windows"
-    },
     {
       "name": "curl",
       "default-features": false,
@@ -20,6 +16,7 @@
     "libjpeg-turbo",
     "libarchive",
     "libjxl",
+    "lcms",
     "libplacebo",
     "libsodium",
     "libpng",
@@ -32,6 +29,7 @@
     "libwebp",
     {
       "name": "libyuv",
+      "features": ["jpeg"],
       "platform": "windows"
     },
     "scnlib",
@@ -41,14 +39,6 @@
       "features": [
         "jpeg"
       ]
-    },
-    {
-      "name": "vulkan-headers",
-      "platform": "!windows"
-    },
-    {
-      "name": "vulkan-loader",
-      "platform": "!windows"
     }
   ]
 }

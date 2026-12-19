@@ -12,14 +12,17 @@ msgstr "Options"
 msgid "自动"
 msgstr "Auto"
 
-msgid "默认启用 Direct3D 11 加速 visual_quality 的 luma、GMSD 与 MS-SSIM 指标；codec 编码/解码仍使用 native CPU 库，失败或小图会自动回退 CPU。"
-msgstr "Direct3D 11 acceleration is on by default for the visual_quality luma, GMSD and MS-SSIM metrics; codec encode/decode still uses the native CPU libraries, and small images or failures fall back to CPU automatically."
-
 msgid "系统默认字体"
 msgstr "System default font"
 
 msgid "就绪"
 msgstr "Ready"
+
+msgid "释放以加入图片队列"
+msgstr "Drop to add images to the queue"
+
+msgid "当前不能接收外部文件"
+msgstr "External files cannot be accepted right now"
 
 msgid "主导航"
 msgstr "Main navigation"
@@ -29,6 +32,9 @@ msgstr "Encode queue"
 
 msgid "参数设置"
 msgstr "Parameters"
+
+msgid "编码参数"
+msgstr "Encode parameters"
 
 msgid "菜单参数"
 msgstr "Menu parameters"
@@ -51,8 +57,8 @@ msgstr "Choose AVIF"
 msgid "极高压缩率 · 支持 HDR · 最高 12-bit"
 msgstr "top compression · HDR · up to 12-bit"
 
-msgid "AWJ 针对 AVIF 做了大量实测与调参，代价是编码较慢；若某台设备打不开，优先更新查看端，而不是降级格式。WebP 编码快、兼容最好，适合作为第二格式，但只有 8-bit。JXL 更现代，能无损转封装 JPEG 并支持 HDR，压缩率略逊 AVIF。JPGLI 是新的 JPEG 编码器，在保持 JPEG 兼容的前提下明显提升压缩率。PNG 为无损输出，也可在参数设置中独立编辑。"
-msgstr "AWJ has put a lot of real-world testing and tuning into AVIF; the price is slower encoding. If some device cannot open the file, update the viewer rather than downgrading the format. WebP encodes fast and has the best compatibility, which makes it a good second format, but it is 8-bit only. JXL is more modern, can losslessly transcode JPEG and supports HDR, though it compresses slightly worse than AVIF. JPGLI is a new JPEG encoder that clearly improves compression while staying JPEG-compatible. PNG is lossless output and can also be edited independently in Parameters."
+msgid "AWJ 针对 AVIF 做了大量实测与调参，代价是编码较慢；若某台设备打不开，优先更新查看端，而不是降级格式。WebP 编码快、兼容最好，适合作为第二格式，但只有 8-bit。JXL 更现代，能无损转封装 JPEG 并支持 HDR，压缩率略逊 AVIF。JPG 兼容常见查看器，自动按源选择 4:2:0 / 4:2:2 / 4:4:4，RGB、灰度与未知源使用三分量 4:4:4，并支持 ISO 21496-1 HDR Gain Map。PNG 默认 SDR 8-bit、HDR 16-bit；q100 无损编码目标像素，q1–99 降低 RGB 有效精度。"
+msgstr "AWJ has put a lot of real-world testing and tuning into AVIF; the price is slower encoding. If some device cannot open the file, update the viewer rather than downgrading the format. WebP encodes fast and has the best compatibility, which makes it a good second format, but it is 8-bit only. JXL is more modern, can losslessly transcode JPEG and supports HDR, though it compresses slightly worse than AVIF. JPG works with common viewers. Auto follows source 4:2:0 / 4:2:2 / 4:4:4; RGB, grayscale and unknown sources use three-component 4:4:4. ISO 21496-1 HDR Gain Maps are supported. PNG defaults to 8-bit SDR and 16-bit HDR. q100 losslessly encodes the target samples; q1–99 reduces effective RGB precision."
 
 msgid "编码器"
 msgstr "Encoder"
@@ -63,23 +69,20 @@ msgstr "AVIF encoder"
 msgid "保持“自动”就是最优解"
 msgstr "Leave this on Auto"
 
-msgid "优先 aom，超限自动切 zenrav1e"
-msgstr "aom first, auto-switch to zenrav1e past the limit"
-
-msgid "aom 支持高位深与 420/422/444，是默认主力。svt-av1-hdr 各项指标均不及 libaom，仅作备选。zenrav1e 能吃下超大图，但不适合当常规默认。"
-msgstr "aom supports high bit depth and 420/422/444, and is the default workhorse. svt-av1-hdr trails libaom on every metric, so it is only a fallback. zenrav1e can swallow very large images, but it is a poor everyday default."
-
 msgid "质量"
 msgstr "Quality"
 
 msgid "由视觉质量自动控制"
 msgstr "Driven by visual quality"
 
-msgid "1-100，越大越好；填 100 及以上为无损"
-msgstr "1-100, higher is better; 100 or above is lossless"
+msgid "1–100，越大质量越高；100 为无损"
+msgstr "1–100, higher means better quality; 100 is lossless"
 
-msgid "AWJ 会把该刻度映射到有损编码器的 crf / quality；默认值取开发者判定的视觉无损点：AVIF 70、WebP 95、JXL 85、JPGLI 90。PNG 固定为无损，质量值为 100。JPEG 转 JXL 默认走无损转封装。"
-msgstr "AWJ maps this scale to the lossy encoders' crf / quality. The defaults sit where the developer judged the result visually lossless: AVIF 70, WebP 95, JXL 85, JPGLI 90. PNG is always lossless with quality fixed at 100. JPEG to JXL defaults to lossless transcoding."
+msgid "1–100，越大质量越高；JPG 始终有损"
+msgstr "1–100, higher means better quality; JPG is always lossy"
+
+msgid "AWJ 会把该刻度映射到有损编码器的 crf / quality；默认值取开发者判定的视觉无损点：AVIF 70、WebP 95、JXL 85、JPG 90。PNG q100 无损，q1–99 量化 RGB，alpha 保持原精度。JPEG 转 JXL 仅在 8-bit 输出计划相符时使用可逆转封装，自动按源精度重编码。"
+msgstr "AWJ maps this scale to the lossy encoders' crf / quality. The defaults sit where the developer judged the result visually lossless: AVIF 70, WebP 95, JXL 85, JPG 90. PNG q100 is lossless. q1–99 quantizes RGB while alpha retains its original precision. Reversible JPEG-to-JXL transcoding requires a matching 8-bit output plan; the automatic source-precision plan re-encodes pixels."
 
 msgid "视觉质量"
 msgstr "Visual quality"
@@ -87,11 +90,11 @@ msgstr "Visual quality"
 msgid "空由质量决定，1-100"
 msgstr "Empty follows quality, 1-100"
 
-msgid "推荐值为50"
-msgstr "Recommended value: 50"
+msgid "建议留空"
+msgstr "Recommended: leave blank"
 
-msgid "填写后会对同一张图反复编码，用 GMSD / MS-SSIM 搜索目标画质，效果类似质量驱动的 VBR，但耗时会翻数倍。"
-msgstr "Once set, the same image is encoded over and over, searching for the target quality with GMSD / MS-SSIM. It behaves like quality-driven VBR, but takes several times as long."
+msgid "留空时由普通质量参数直接控制。若确实需要启用视觉质量搜索，建议从 50 左右开始；填写后会对同一张图反复编码，并用 GMSD / MS-SSIM 搜索目标画质，耗时会显著增加。"
+msgstr "Leave blank to let the regular quality setting control the encode directly. If you explicitly need visual-quality search, start around 50; once set, AWJ repeatedly encodes the same image and searches for the target quality with GMSD / MS-SSIM, which can significantly increase processing time."
 
 msgid "速度"
 msgstr "Speed"
@@ -108,6 +111,9 @@ msgstr "The default sits at the balance point between speed and picture quality,
 msgid "资源限制"
 msgstr "Resource limits"
 
+msgid "右键菜单选项"
+msgstr "Context menu options"
+
 msgid "线程"
 msgstr "Threads"
 
@@ -116,9 +122,6 @@ msgstr "Auto/thread count"
 
 msgid "留空 = 自动"
 msgstr "Empty = automatic"
-
-msgid "核心多时预留 4 个"
-msgstr "reserves 4 on many-core CPUs"
 
 msgid "填数字即为总线程上限。自动策略给桌面和 UI 留余量：逻辑核心 ≥12 预留 4 个，5-11 预留 2 个，2-4 预留 1 个，单核仍用 1 个。"
 msgstr "A number sets the total thread budget. The automatic policy leaves headroom for the desktop and the UI: 4 threads held back at ≥12 logical cores, 2 at 5-11, 1 at 2-4, and a single core still uses 1."
@@ -135,8 +138,14 @@ msgstr "e.g. 4 (in GiB)"
 msgid "min(总内存 80%, 可用 50%)"
 msgstr "min(80% of total, 50% of free)"
 
-msgid "填数字即为内存占用上限，单位 GiB。设置页可以解除内存限制，解除后覆盖这一项。"
-msgstr "A number sets the memory ceiling, in GiB. The settings page can lift the memory limit, which then overrides this value."
+msgid "当前会话已解除预算"
+msgstr "Budget lifted for this session"
+
+msgid "保留手动值"
+msgstr "Manual value preserved"
+
+msgid "新会话沿用菜单预算"
+msgstr "New sessions keep the menu budget"
 
 msgid "尺寸限制"
 msgstr "Size limit"
@@ -147,35 +156,50 @@ msgstr "Image size limit"
 msgid "无限制"
 msgstr "Unlimited"
 
-msgid "手动"
-msgstr "Manual"
+msgid "手动放大"
+msgstr "Manual upscale"
 
-msgid "自动 = 保证还能正确解码"
-msgstr "Auto keeps the image decodable"
+msgid "手动缩小"
+msgstr "Manual downscale"
 
-msgid "按格式与解码能力限制边长，也可以切换成无限制。手动时取宽、高、长边、短边里最严格的一项。"
-msgstr "Edge length is capped by format and decoder capability; you can also switch to unlimited. Manual takes the strictest of width, height, long edge and short edge."
+msgid "固定长／宽"
+msgstr "Fixed dimensions"
 
-msgid "手动尺寸"
-msgstr "Manual size"
+msgid "取已填条件的最大倍率"
+msgstr "Use the largest specified scale factor"
 
-msgid "最大宽度"
-msgstr "Max width"
+msgid "取已填条件的最小倍率"
+msgstr "Use the smallest specified scale factor"
 
-msgid "最大宽"
-msgstr "Max width"
+msgid "尺寸与比例二选一"
+msgstr "Use dimensions or percentage"
 
-msgid "最大高度"
-msgstr "Max height"
+msgid "自动按格式限制边长"
+msgstr "Automatic format dimension limits"
 
-msgid "最大高"
-msgstr "Max height"
+msgid "缩放统一使用 Spline36。手动放大／缩小可组合宽、高、长边、短边和比例，允许超过或低于 100%。固定模式的尺寸与比例互斥：填尺寸时等比居中补边，只填比例时按比例缩放；不透明输出补黑边。"
+msgstr "All scaling uses Spline36. Manual scaling combines width, height, long edge, short edge and percentage, above or below 100%. In fixed mode, dimensions and percentage are mutually exclusive: dimensions create a centered canvas; a percentage alone scales proportionally. Opaque output uses black padding."
 
-msgid "最大长边"
-msgstr "Max long edge"
+msgid "尺寸参数"
+msgstr "Size parameters"
 
-msgid "最大短边"
-msgstr "Max short edge"
+msgid "宽度"
+msgstr "Width"
+
+msgid "高度"
+msgstr "Height"
+
+msgid "长边"
+msgstr "Long edge"
+
+msgid "短边"
+msgstr "Short edge"
+
+msgid "缩放比例"
+msgstr "Scale percent"
+
+msgid "比例"
+msgstr "Percent"
 
 msgid "格式高级选项"
 msgstr "Advanced format options"
@@ -186,6 +210,24 @@ msgstr "Bit depth"
 msgid "保持原片"
 msgstr "Keep source"
 
+msgid "留空自动选择"
+msgstr "Leave blank for Auto"
+
+msgid "SDR 8 / HDR 16-bit"
+msgstr "SDR 8 / HDR 16-bit"
+
+msgid "按源 10 / 12 / 16-bit"
+msgstr "Source-based 10 / 12 / 16-bit"
+
+msgid "PNG 兼容性优先：SDR 默认 8-bit，HDR 默认 16-bit。可显式填写 8/16；SDR 16-bit 可能影响兼容性。"
+msgstr "PNG prioritizes compatibility: SDR defaults to 8-bit, HDR to 16-bit. Explicit 8/16 is supported; 16-bit SDR may reduce compatibility."
+
+msgid "JXL 按所选呈现的有效精度选择 10/12/16-bit，16-bit 源保留 16-bit；显式 8/10/12/16 优先。JPG 可逆转封装仅兼容 8-bit 输出计划。"
+msgstr "JXL selects 10/12/16-bit from the selected rendition's effective precision and retains 16-bit sources. Explicit 8/10/12/16 takes priority. Reversible JPG transcoding requires an 8-bit output plan."
+
+msgid "按所选呈现选择 10/12-bit；Gain Map 重建图与原底图分别作为基准，显式 8/10/12 优先。"
+msgstr "Choose 10/12-bit from the selected rendition: use the reconstructed Gain Map image or the retained base as appropriate. Explicit 8/10/12 takes priority."
+
 msgid "自动至少 10-bit"
 msgstr "Auto uses 10-bit or better"
 
@@ -195,20 +237,14 @@ msgstr "Sources at ≤10-bit are lifted to 10-bit, sources at ≥12-bit are capp
 msgid "色度采样"
 msgstr "Chroma subsampling"
 
-msgid "自动 = 跟随源"
-msgstr "Auto follows the source"
-
-msgid "JPGLI 支持 444 / 422 / 420，自动时用 Jpegli 默认采样。"
-msgstr "JPGLI supports 444 / 422 / 420; auto uses the Jpegli default subsampling."
-
-msgid "一律以 YUV 编码：源是 420 / 422 / 444 就原样保留，RGB 与 RGBA 视作 444，灰度按 420 处理。"
-msgstr "Everything is encoded as YUV: sources already at 420 / 422 / 444 are kept as they are, RGB and RGBA are treated as 444, and grayscale is handled as 420."
+msgid "JPG 支持 444 / 422 / 420；自动保留源 420 / 422 / 444，RGB / RGBA、灰度与未知源使用三分量 444；不支持 400。"
+msgstr "JPG supports 444 / 422 / 420. Auto retains source 420 / 422 / 444; RGB / RGBA, grayscale and unknown sources use three-component 444. 400 is not supported."
 
 msgid "渐进"
 msgstr "Progressive"
 
-msgid "JPGLI 渐进级别"
-msgstr "JPGLI progressive level"
+msgid "JPG 渐进级别"
+msgstr "JPG progressive level"
 
 msgid "关闭"
 msgstr "Off"
@@ -227,6 +263,12 @@ msgstr "Optimize Huffman tables"
 
 msgid "启用 XYB"
 msgstr "Enable XYB"
+
+msgid "仅限单层 JPG"
+msgstr "Single-layer JPG only"
+
+msgid "XYB 需要 ICC 色彩管理。部分查看器无法还原双层 JPG 的 HDR。"
+msgstr "XYB requires ICC color management. Some viewers cannot restore HDR from dual-layer JPGs."
 
 msgid "透明通道"
 msgstr "Alpha channel"
@@ -288,8 +330,8 @@ msgstr "Available for AVIF/WebP/JXL; other formats ignore it."
 msgid "右键色度采样"
 msgstr "Context menu chroma subsampling"
 
-msgid "AVIF/JPGLI 可用；其他格式会忽略。"
-msgstr "Available for AVIF/JPGLI; other formats ignore it."
+msgid "AVIF/JPG 可用；其他格式会忽略。"
+msgstr "Available for AVIF/JPG; other formats ignore it."
 
 msgid "右键透明通道"
 msgstr "Context menu alpha channel"
@@ -297,11 +339,11 @@ msgstr "Context menu alpha channel"
 msgid "强制"
 msgstr "Force"
 
-msgid "仅 AVIF 可用；JPGLI 不支持强制保留透明通道。"
-msgstr "Available for AVIF only; JPGLI cannot force-keep the alpha channel."
+msgid "仅 AVIF 可用；JPG 不支持强制保留透明通道。"
+msgstr "Available for AVIF only; JPG cannot force-keep the alpha channel."
 
-msgid "右键 JPGLI 渐进级别"
-msgstr "Context menu JPGLI progressive level"
+msgid "右键 JPG 渐进级别"
+msgstr "Context menu JPG progressive level"
 
 msgid "关闭为顺序 JPEG；普通和更细使用渐进编码。"
 msgstr "Off writes sequential JPEG; normal and finer use progressive encoding."
@@ -312,8 +354,8 @@ msgstr "Huffman tables"
 msgid "渐进 JPEG 会自动启用哈夫曼表优化。"
 msgstr "Progressive JPEG enables Huffman table optimization automatically."
 
-msgid "JPGLI 实验选项。"
-msgstr "Experimental JPGLI option."
+msgid "JPG 实验选项。"
+msgstr "Experimental JPG option."
 
 msgid "右键图片尺寸限制"
 msgstr "Context menu image size limit"
@@ -390,6 +432,12 @@ msgstr "Append time"
 msgid "追加随机"
 msgstr "Append random"
 
+msgid "追加序号"
+msgstr "Append number"
+
+msgid "追加序号：同名时使用 name(1).ext、name(2).ext，不覆盖已有文件。"
+msgstr "Append number: use name(1).ext, name(2).ext on conflict without replacing existing files."
+
 msgid "参数"
 msgstr "Params"
 
@@ -405,11 +453,17 @@ msgstr "Rand"
 msgid "哈希"
 msgstr "Hash"
 
-msgid "写入 CSV 报告"
-msgstr "Write CSV report"
-
 msgid "写入运行日志"
 msgstr "Write run log"
+
+msgid "删除源文件"
+msgstr "Delete source files"
+
+msgid "同时写入运行日志与 CSV 报告（log/summery.csv）。"
+msgstr "Write both the run log and CSV report (log/summery.csv)."
+
+msgid "仅成功编码后立即移入回收站，不会永久删除；失败、取消或跳过时保留源文件。"
+msgstr "Move source files to the Recycle Bin immediately after successful encoding, never permanently delete them. Keep sources on failure, cancellation or skip."
 
 msgid "强制终止"
 msgstr "Force stop"
@@ -449,6 +503,15 @@ msgstr "Folder"
 
 msgid "大小"
 msgstr "Size"
+
+msgid "源文件大小"
+msgstr "Source size"
+
+msgid "输出大小"
+msgstr "Output size"
+
+msgid "显示列"
+msgstr "Show columns"
 
 msgid "状态"
 msgstr "Status"
@@ -525,35 +588,23 @@ msgstr "Advanced and experimental features"
 msgid "开启后，若内置的专业级 Native 解码器（如 libavif, libwebp）加载图片失败，系统将自动尝试使用 Windows WIC（Windows Imaging Component）作为兜底解码路径。"
 msgstr "When enabled, if the built-in professional native decoders (such as libavif or libwebp) fail to load an image, Windows WIC (Windows Imaging Component) is tried automatically as a fallback decode path."
 
-msgid "GPU 加速视觉质量"
-msgstr "GPU-accelerated visual quality"
-
 msgid "视觉质量未达标时兜底输出"
 msgstr "Output a fallback when visual quality is not met"
 
 msgid "填写视觉质量后生效；未填写视觉质量时此选项保持可选，但不会参与本次编码。启用后，visual_quality 搜索没有候选达到目标时仍输出最接近目标的候选；关闭时未达标会失败。"
 msgstr "Takes effect once visual quality is set; while visual quality is empty this option stays selectable but plays no part in the encode. When enabled, if no candidate in the visual_quality search reaches the target, the closest candidate is still written; when disabled, missing the target fails the task."
 
-msgid "解除 20 GiB 输入/运行时上限"
-msgstr "Lift the 20 GiB input/runtime cap"
+msgid "解除工作集内存预算"
+msgstr "Lift the working-set memory budget"
 
-msgid "仅当前会话生效，不会写入 AWJ.jsonc。"
-msgstr "Applies to this session only; never written to AWJ.jsonc."
+msgid "优先于自动和手动工作集预算，保留手动值；仅当前会话生效，不会写入 AWJ.jsonc 或预设。"
+msgstr "Overrides automatic and manual working-set budgets while preserving the manual value. Applies to this session only; never written to AWJ.jsonc or presets."
 
 msgid "警告：图片或工作集过大时可能导致内存耗尽、进程被系统杀死或整机卡死。仅在明确需要处理超大文件时临时开启。"
 msgstr "Warning: an oversized image or working set can exhaust memory, get the process killed by the system, or freeze the whole machine. Turn this on temporarily only when you genuinely need to handle very large files."
 
-msgid "启用实验性编码器（zenrav1e）"
-msgstr "Enable experimental encoders (zenrav1e)"
-
-msgid "启用后，构建支持时可在自动大图链路中使用 zenrav1e；普通队列自动不会选择实验编码器。不可用时相关路径会跳过或置灰。"
-msgstr "When enabled and the build supports it, zenrav1e can be used in the automatic large-image path; the normal queue never picks an experimental encoder on its own. Where it is unavailable, the related paths are skipped or greyed out."
-
-msgid "关于后端"
-msgstr "About the backend"
-
-msgid "Studio 输出支持 libavif / AOM、svt-av1-hdr、实验 zenrav1e、WebP、JXL、JPGLI 与无损 PNG。"
-msgstr "Studio output supports libavif / AOM, svt-av1-hdr, experimental zenrav1e, WebP, JXL, JPGLI, and lossless PNG."
+msgid "关于"
+msgstr "About"
 
 msgid "队列操作"
 msgstr "Queue actions"
@@ -694,6 +745,15 @@ msgstr "The name and description are written to executable-adjacent preset/*.jso
 msgid "内置默认"
 msgstr "Built-in default"
 
+msgid "右键菜单"
+msgstr "Context menu"
+
+msgid "保存右键菜单"
+msgstr "Save context menu"
+
+msgid "右键菜单名称固定；简介和五种格式的菜单参数会写入 Studio 配置，并在保存菜单时同步。"
+msgstr "The context menu name is fixed. Its description and five format settings are saved in Studio config and synchronized when saved."
+
 msgid "取消"
 msgstr "Cancel"
 
@@ -703,8 +763,8 @@ msgstr "Not checked yet"
 msgid "鼠标悬停在预设名称上可查看这里的简介。"
 msgstr "Hover a preset name to read its description here."
 
-msgid "退出后隐藏更新日志"
-msgstr "Hide changelog after exit"
+msgid "仅在更新后显示更新日志"
+msgstr "Show changelog only after updates"
 
 msgid "文件时间"
 msgstr "File timestamps"
@@ -720,3 +780,216 @@ msgstr "Preset description"
 
 msgid "预设名称"
 msgstr "Preset name"
+
+msgid "AOM 支持高位深与 420/422/444；超出单图能力时自动使用 AOM Grid，保留原尺寸。"
+msgstr "AOM supports high bit depths and 4:2:0/4:2:2/4:4:4. Images beyond its single-image limits use AOM Grid automatically and retain their dimensions."
+
+msgid "AOM，超限自动使用 Grid"
+msgstr "AOM, with automatic Grid for large images"
+
+msgid "AVIF 颜色表示"
+msgstr "AVIF color representation"
+
+msgid "AVIF.png：实际编码为 AVIF，仅额外添加 .png 文件名后缀"
+msgstr "AVIF.png: encoded as AVIF with an extra .png filename suffix"
+
+msgid "Studio 输出支持 libavif / AOM、WebP、JXL、JPG 与 PNG。"
+msgstr "Studio supports libavif / AOM, WebP, JXL, JPG and PNG output."
+
+msgid "YUV 始终使用非 Identity 矩阵；跟随源仅在 RGB/RGBA 或 Identity 源时使用 RGB/GBR Identity；RGB(A)/GBR(A) 强制 4:4:4 并自动选择 AOM。"
+msgstr "YUV always uses a non-Identity matrix. Follow source uses RGB/GBR Identity only for RGB/RGBA or Identity sources. RGB(A)/GBR(A) forces 4:4:4 and automatically selects AOM."
+
+msgid "删除"
+msgstr "Delete"
+
+msgid "实际编码为 AVIF，仅额外添加 .png 文件名后缀"
+msgstr "Encoded as AVIF with an extra .png filename suffix"
+
+msgid "检测到旧版系统级 AWJ 菜单，清理需要管理员权限。"
+msgstr "Legacy system-wide AWJ menus detected. Administrator permission is required to remove them."
+
+msgid "注入右键菜单（最多 10 个预设）"
+msgstr "Add to context menu (up to 10 presets)"
+
+msgid "清理历史系统菜单"
+msgstr "Remove legacy system menus"
+
+msgid "确定删除此用户预设？"
+msgstr "Delete this user preset?"
+
+msgid "确认删除"
+msgstr "Confirm deletion"
+
+msgid "跟随源"
+msgstr "Follow source"
+
+msgid "颜色表示"
+msgstr "Color representation"
+
+msgid "额外添加 .png 后缀"
+msgstr "Append .png suffix"
+
+msgid "默认 YUV"
+msgstr "Default YUV"
+
+msgid "删除预设"
+msgstr "Delete preset"
+
+msgid "缩小至"
+msgstr "Scale to"
+
+msgid "JPG无损转换"
+msgstr "Lossless JPG conversion"
+
+msgid "兼容性右键菜单"
+msgstr "Compatibility context menu"
+
+msgid "需要管理员权限；AWJ 会自动请求提权，无需以管理员身份启动 AWJ。"
+msgstr "Requires administrator privileges. AWJ requests elevation automatically; you do not need to start AWJ as administrator."
+
+msgid "用于兼容 Directory Opus（DOpus）等第三方资源管理器；使用 Windows 文件资源管理器时无需勾选。"
+msgstr "For compatibility with Directory Opus (DOpus) and other third-party file managers. Leave unchecked when using Windows File Explorer."
+
+msgid "正在应用右键菜单设置；修改机器菜单时需要管理员权限。"
+msgstr "Applying context menu settings. Machine menu changes require administrator privileges."
+
+msgid "检查更新"
+msgstr "Check for updates"
+
+msgid "400 强制灰度并保留透明；YUV + 自动参考 avifenc：保留源 420 / 422 / 444，灰度使用 400，RGB / RGBA 与未知源使用 444。"
+msgstr "400 forces grayscale and retains alpha. YUV + auto follows avifenc: retain source 420 / 422 / 444; grayscale uses 400, RGB / RGBA and unknown sources use 444."
+
+msgid "AWJ的GitHub仓库地址："
+msgstr "AWJ GitHub repository: "
+
+msgid "问题反馈/Q群交流："
+msgstr "Feedback / QQ group: "
+
+msgid "系统默认"
+msgstr "System default"
+
+msgid "HDR增益图"
+msgstr "HDR Gainmap"
+
+msgid "自动 · 1/16"
+msgstr "Auto · 1/16"
+
+msgid "自动 · 1/4"
+msgstr "Auto · 1/4"
+
+msgid "自动 · 全尺寸"
+msgstr "Auto · Full size"
+
+msgid "强制 · 1/16"
+msgstr "Force · 1/16"
+
+msgid "强制 · 1/4"
+msgstr "Force · 1/4"
+
+msgid "强制 · 全尺寸"
+msgstr "Force · Full size"
+
+msgid "默认 XYB"
+msgstr "Default XYB"
+
+msgid "建议选择10bit"
+msgstr "10bit recommended"
+
+msgid "留空=自动"
+msgstr "Blank = auto"
+
+msgid "自动 · 1/16 为默认值"
+msgstr "Default Auto · 1/16"
+
+msgid "AWJ 针对 AVIF 做了大量实测与调参，压缩率高，代价是编码较慢。如果设备打不开 AVIF，建议优先更新看图软件。WebP 编码快、兼容性好，适合作为第二选择，但只有 8-bit。JXL 更现代，能无损转封装 JPEG 并支持 HDR，压缩率通常略逊于 AVIF。"
+msgstr "AWJ is tuned for high AVIF compression at the cost of slower encoding. If a device cannot open AVIF, try updating its image viewer first. WebP is fast and widely supported, but limited to 8 bits. JXL supports HDR and reversible JPEG transcoding. It typically compresses slightly less than AVIF."
+
+msgid "1–100，越大质量越高。100 为无损"
+msgstr "1–100, higher is better. 100 is lossless"
+
+msgid "1–100，越大质量越高。JPG 始终有损"
+msgstr "1–100, higher is better. JPG is always lossy"
+
+msgid "1–100，越大质量越高。RGB(A) 在 100 时无损"
+msgstr "1–100, higher is better. RGB(A) is lossless at 100"
+
+msgid "质量越高，文件通常越大。不同格式的质量刻度不能直接比较。建议从各自的默认值开始，AVIF 70、WebP 95、JXL 85、JPG 90、PNG 100。"
+msgstr "Higher quality usually produces larger files. Quality scales vary by format. Start with the defaults of AVIF 70, WebP 95, JXL 85, JPG 90 and PNG 100."
+
+msgid "默认值兼顾编码时间和文件大小。同一质量下，调低速度通常能减小文件，批量转换时可调高速度以节省时间。"
+msgstr "The default balances encoding time and file size. At the same quality, a lower speed usually saves space. Raise it to finish batches faster."
+
+msgid "填写所有任务共用的线程上限。自动模式会为其他程序预留线程，12 个及以上逻辑核心预留 4 个，5–11 个预留 2 个，2–4 个预留 1 个。"
+msgstr "Set the thread limit shared by all tasks. Auto reserves 4 threads on systems with 12 or more logical CPUs, 2 on systems with 5–11, and 1 on systems with 2–4."
+
+msgid "缩放使用 Spline36。手动模式可组合宽、高、长边、短边和比例。固定模式下，填写尺寸会等比缩放并居中补边，只填比例则按比例缩放。"
+msgstr "Resizing uses Spline36. Manual modes can combine width, height, long edge, short edge and percentage. Fixed dimensions preserve the aspect ratio and center the image with padding. A percentage alone scales the image proportionally."
+
+msgid "自动按源图精度选择 10、12 或 16bit，16bit 源图保留 16bit。手动选择较低位深会减少可用的色阶。"
+msgstr "Auto selects 10, 12 or 16 bits and preserves 16-bit sources at 16 bits. A lower bit depth reduces the number of color levels."
+
+msgid "自动按源图精度选择 10 或 12bit。10bit 有助于减少渐变色带，需要兼容较旧设备时可选 8bit。"
+msgstr "Auto selects 10 or 12 bits based on source precision. 10bit helps reduce banding in gradients. Choose 8bit for older devices."
+
+msgid "YUV 可调整色度采样。RGB(A) 保留完整的颜色分辨率，适合文字和细线。"
+msgstr "YUV supports adjustable chroma sampling. RGB(A) retains full color resolution for text and fine lines."
+
+msgid "YUV 兼容性好。XYB 按人眼对颜色的敏感度分配精度，查看时需要软件支持 ICC 色彩管理。"
+msgstr "YUV is widely supported. XYB allocates precision by visual sensitivity and requires a viewer with ICC color management."
+
+msgid "XYB 适合压缩照片。RGB(A) 直接编码颜色通道，适合需要无损保存的图像。"
+msgstr "XYB works well for photos. RGB(A) encodes the color channels directly and is useful for lossless storage."
+
+msgid "选择“跟随源”时，若源图的颜色表示不受支持，则使用默认值。"
+msgstr "Follow source uses the default if the source representation is unsupported."
+
+msgid "444 保留完整色彩细节，适合文字和截图。422 将水平色度分辨率减半，420 将水平和垂直色度分辨率都减半，适合照片。灰度源自动使用 420，U 和 V 均为中性值。"
+msgstr "444 keeps full color detail for text and screenshots. 422 halves horizontal chroma resolution. 420 halves it in both directions and works well for photos. Grayscale sources use 420 with neutral U and V on Auto."
+
+msgid "400 输出灰度图，可保留透明通道。"
+msgstr "400 outputs grayscale and can retain transparency."
+
+msgid "自动为 HDR 输入生成 SDR 底图和增益图。关闭后只输出 SDR。强制模式遇到纯 SDR 输入会报错。"
+msgstr "Auto creates an SDR base and a gain map from HDR input. Off outputs SDR only. Force rejects SDR-only input."
+
+msgid "自动保留源图已有的 HDR 和 SDR 两种呈现。关闭后优先保留 HDR。强制模式为单层 HDR 补充 SDR，纯 SDR 输入会报错。"
+msgstr "Auto keeps both HDR and SDR when present. Off favors HDR. Force adds an SDR rendition to single-layer HDR and rejects SDR-only input."
+
+msgid "可逆转封装"
+msgstr "Reversible transcoding"
+
+msgid "位深选择 8bit 并保留元数据时，符合条件的 JPG 可直接转为 JXL，之后可还原原始 JPG 文件。"
+msgstr "Choose 8bit and keep metadata to transcode eligible JPG files to JXL. The original JPG file can then be recovered."
+
+msgid "逐步显示图像"
+msgstr "Progressive display"
+
+msgid "加载时先显示整张预览，再逐步补充细节。选择“更细”可增加显示阶段。"
+msgstr "Show a preview of the full image first, then add detail as it loads. The finer setting adds more stages."
+
+msgid "减小文件体积"
+msgstr "Smaller files"
+
+msgid "根据图像内容优化编码表，通常能减小文件，不改变画质。"
+msgstr "Optimize the coding tables for this image to save space without changing image quality."
+
+msgid "自动保留源采样"
+msgstr "Auto keeps source sampling"
+
+msgid "自动仅降低 B 分量的分辨率"
+msgstr "Auto reduces B resolution only"
+
+msgid "RGB(A) 使用 444"
+msgstr "RGB(A) uses 444"
+
+msgid "每个像素都保留完整的颜色信息。可切换到 YUV 选择其他采样方式。"
+msgstr "Every pixel retains full color detail. Switch to YUV to choose another sampling mode."
+
+msgid "自动模式根据可用内存安排并行任务。手动输入以 GiB 为单位，实际内存占用可能超过预算。设置中解除预算只对当前会话生效。"
+msgstr "Auto schedules tasks based on available memory. Enter a budget in GiB to set it manually. Actual memory use can exceed the budget. Lifting the budget in Settings affects only this session."
+
+msgid "1/16 表示宽高各为主图的 1/4。较大的增益图通常能保留更多局部细节，也会增大文件。"
+msgstr "At 1/16, each dimension is a quarter of the main image. Larger maps usually preserve more local detail and increase file size."
+
+msgid "选择 444 可保留三个分量的完整分辨率，文件通常更大。"
+msgstr "Choose 444 to keep all three components at full resolution, usually at a larger file size."

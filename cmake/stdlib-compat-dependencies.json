@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "normalization": "UTF-8 text, CRLF normalized to LF",
+  "expected": {
+    "tag": "v1.3.1",
+    "commit": "1770e3559f2f6ea4a5fb4f577ad22aeb30fbd8e4",
+    "url": "https://codeload.github.com/TartanLlama/expected/tar.gz/1770e3559f2f6ea4a5fb4f577ad22aeb30fbd8e4",
+    "sha256": "8e6655be615ab8dd3a52745d54c8e88258e58a5c0efe4c4133072abe82414885",
+    "license": "CC0-1.0"
+  },
+  "fmt": {
+    "tag": "12.2.1",
+    "commit": "208219daff58f2a7438f6931cc2ddc358acf33ef",
+    "url": "https://codeload.github.com/fmtlib/fmt/tar.gz/208219daff58f2a7438f6931cc2ddc358acf33ef",
+    "sha256": "c1106d5352f722a9ed1a822ec64d8ac6513db865bd218cb5e89a6a560c35a3b6",
+    "license": "MIT"
+  },
+  "files": [
+    {
+      "path": "src/compat/vendor/expected/include/tl/expected.hpp",
+      "sha256": "0788f7d544a2fdec1dd7a794e1e9863ad4cc6a8817982b6fd93fd98724b9fa19"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/base.h",
+      "sha256": "69af049b3bdb13b1c233970398660a149f2792f17e3d436f36a5d1cc4315345b"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/chrono.h",
+      "sha256": "a2e569b0f671e89e7691cdd8653d4f695da25174d9c203a2434ce62ed34a2b40"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/color.h",
+      "sha256": "80db3364b9f5b8247f4012d05d1353be1d0aed7c1b5bd65bdcd2817d50b64e7c"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/format.h",
+      "sha256": "5e740d482da59d18744ee2065fcfef721a332f88d09872139733fe8822ba3c2a"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/format-inl.h",
+      "sha256": "4ef7a3280f278ab07a5e4679cbeb7c5ac2bb3acccf1a29e451fcf0be5cd4bd5d"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/ostream.h",
+      "sha256": "663ab18a9c1cf8e7687d61ceb1acdcecd8c6484621855453fe83bc467c1b44c5"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/ranges.h",
+      "sha256": "0a9297b2feb4443413807ff5bc03e82b4671c150fdfadc869b009ff90b6015a1"
+    },
+    {
+      "path": "src/compat/vendor/fmt/include/fmt/xchar.h",
+      "sha256": "1d68c1ed984d18ea267f02583e91e8297be8d23ccd3659fc5c3145bc1cbf2f25"
+    },
+    {
+      "path": "src/compat/vendor/fmt/src/format.cc",
+      "sha256": "5ccc4d8a363bd5c570782bc3dd92020664b1aa89de2d48b3b87d040c8c7bcc02"
+    }
+  ]
+}

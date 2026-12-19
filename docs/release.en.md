@@ -1,59 +1,45 @@
-# AWJ 1.0.4–1.0.9 release
+# Release guide
 
-Keep every build, staging directory, archive, and old-version sample under repository `build/` or `bin/`; never create release files at the `D:/` root. Keep the Windows 1.0.3 and 1.0.6 samples only in `bin/old-versions/1.0.3/` and `bin/old-versions/1.0.6/`; retain no other later old version unless explicitly requested.
+[Home](../README.en.md) · [Build](../CONTRIBUTING.md) · [Update security](update-security.en.md) · [中文](release.md)
 
-Frozen 1.0.4/1.0.5 publication must check out the `1.0.4` tag and use the scripts frozen with that tag; do not backport the 1.0.6 keyring/expiry policy into either bridge release.
+## Candidates and releases
 
-## 1.0.4 prerelease
+Obtain confirmation that the optimized Windows build works for its intended use and that the bilingual release notes and download list are approved. Linux and SDK preparation can run in parallel. Check `VERSION`, both application and SDK `vcpkg.json` files and `cmake/codec-dependencies.json` together. Put matching version and date headings at the top of both changelogs.
 
-Run Windows Release CTest plus Studio/CLI smoke, then ordinary WSL Linux Release build, CTest, CLI, ELF, and archive checks. Do not run updater end-to-end tests in WSL or a VM. Merge directly to `master`, tag a clean 1.0.4 commit, and build both platforms from that tag's locked dependencies.
+Build Windows x64 and native Linux x64 Release from the same clean source commit and matching version tag. Preserve AVX2 / x86-64-v3, IPO/LTO, runtime policy and full third-party licenses. Record targeted tests and artifact checks, identifying the source and boundaries of any reused evidence; do not rerun unrelated full suites by default.
 
-Run `scripts/package-release.ps1` exactly once with the three platform binary paths, `-ArchiveManifestSequence`, UTC time, and the external Ed25519 seed/public key. It writes only `build/release/1.0.4/`, runs `7z t`, extracts into a new directory, verifies every file SHA-256, runs Windows CLI `--help`, and stages the signed v2 manifest. Archives contain the binary, checksum file, `LICENSE`, `THIRD_PARTY_NOTICES.txt`, `THIRD_PARTY_LICENSES/`, and `BUILD_INFO.txt`; run Linux `AWJ --help` and `readelf -d` in the normal WSL validation. Create a draft prerelease, upload exactly the resulting `AWJ_Win.7z` and `AWJ_Linux.7z`, verify it is complete, then publish it. Immutable Releases prevent later asset or tag changes. Verify public downloads, then commit and push only the already-generated signed `update-manifest-v2.json` and `.sig`. Do not rerun packaging solely to sign the manifest: archive member timestamps could otherwise change its hash.
+- Windows applications and SDKs use actual MSVC `cl.exe` and matching Microsoft tools. `release.ps1 -SkipUpdateManifest -Generator Ninja -CompilerDirectory <MSVC-directory> -BuildTests` supports isolated build, runtime and dependency paths, retaining `/GL` and final `/LTCG`. Do not use clang-cl or relabel old binaries as a replacement.
+  Since 1.4.0, Windows Skia uses the static MSVC CRT. A source build of Skia uses LLVM and the Windows SDK. If Windows path-length limits affect the build, set SKIA_SOURCE_DIR to a short path containing the pinned Skia source and its synchronized dependencies. AWJ itself still builds with MSVC.
+- Linux uses `scripts/package-linux-release.sh --binary <native-binary> --build-directory <native-build>`. Build and package on the native WSL filesystem with Clang 23, libc++, Release IPO/LTO and x86-64-v3; reuse only valid caches belonging to that source directory.
+- `scripts/package-release.ps1` verifies both platform binaries, their build evidence and the validation report before creating a new stage. Official publication requires a channel, increasing manifest sequence, trusted keyring, delegated release key ID, public key, external seed file and expiry.
+- Exact application members remain `AWJ.exe`, `AWJ.com`, `LICENSE`, `NOTICE.txt` on Windows, and `AWJ`, `LICENSE`, `NOTICE.txt` on Linux. Validate local archive round trips, permissions, versions and SHA-256.
 
-The v2 manifest has its own sequence and only archive assets. Each required member binds to the archive URL, size, and SHA-256; clients do not fall back to raw assets.
+Local candidates use explicit `-LocalCandidate` / `--local-candidate` modes. `-SkipManifests` is restricted to local candidates; it cannot bypass formal signing or clean-source gates. Deliver into `bin/<VERSION>/` and preserve existing packages and the user-managed `bin/x64/`. When an existing candidate must remain at its original path, `-PreserveVersionCandidates` permits new formal members only and refuses name collisions.
 
-## 1.0.5 bridge prerelease
+## SDK and corresponding source (1.3.0+)
 
-Create 1.0.5 from the locked 1.0.4 source, changing only version, changelog, and release notes. Validate the same build and archives, then publish exactly `AWJ_Win.7z`, `AWJ_Linux.7z`, `AWJ.exe`, and `AWJ.com`. Its notes must state that functionality is identical to 1.0.4, it exists only for the 1.0.3 updater bridge test, and normal users should download 1.0.4.
+Use the explicit `windows-x64-msvc`, `linux-x64-clang23` and `hmos-arm64-api26-clang23` profiles. Reproduce historical releases from their matching version tags; the current entry no longer accepts the old Clang 21 profiles or per-version HMOS previews. Install only the `AWJimageSDK` component. On each native host, run `scripts/package-sdk-release.cmake` with `TARGET_PROFILE`, `WORK_ROOT`, `INSTALL_DIRECTORY`, a new `OUTPUT_DIRECTORY` and actual `BUILD_EVIDENCE`. Windows/Linux also require a real CTest `TEST_REPORT`; HMOS 1.3.5+ supplies the actual build and link inputs required by the cross-build contract below. Windows provides `MSVC_DIRECTORY` for production compiler identity and `LLVM_DIRECTORY` only for binary inspection.
 
-Before creating the immutable 1.0.5 Release, run the packager once with `-BridgeRelease` and a strictly higher `-LegacyManifestSequence`, create a draft, upload the four assets it produced, verify it is complete, then publish. After public-download validation, commit only the already-generated legacy v1 1.0.5 entry; it is not a v2 candidate. On Windows, use an isolated copy of `bin/old-versions/1.0.3/` to validate the local 1.0.3→1.0.5 download, verification, install, health check, and rollback. Stop after it passes. 1.0.6 has separate authorization and follows the next section; updater E2E remains prohibited in a VM or WSL.
+Build records bind the same clean tag, commit, normalized source fingerprint, real compiler and effective configuration, native codecs, library and applicable report hashes. Windows/Linux packaging checks the local archive round trip and exact C exports, then builds and runs installed C99/C++11/C++17 consumers and the relocated stream tool. Failed, skipped or missing JUnit cases remain errors. HMOS uses its explicit linking-based validation tier; desktop execution records cannot stand in for it.
 
-## 1.0.6 security prerelease
+`scripts/package-source-release.ps1 -OutputDirectory <new-project-build-directory>` archives the formal source commit and checks the version, SDK, build scripts and license members.
 
-1. Finish frozen 1.0.4/1.0.5 assets, public-download validation, and the local bridge test first; 1.0.6 must not rewrite either tag or asset.
-2. Keep the seed outside the repository at `C:\Users\ROG\Documents\AWJimage-secrets\update-ed25519-seed.hex`. Do not read, print, commit, or copy it; legacy, recovery-root, and release seeds all need independent encrypted offline backups.
-3. Have two roots sign `update-keyring-v1.json`, confirm its sequence increases strictly and its `expires_at` is at most 180 days out, and commit the `.sig` before publishing an update manifest. See [update signing and key rotation](update-security.en.md).
-4. From a clean 1.0.6 tag, first create the Linux archive in a native Linux worktree; never compile or package a Linux asset under `/mnt/...`:
+Pass all generated `asset-evidence.json` files to the application packager using `-AdditionalAssetEvidencePaths`. Version 1.3.0 requires Windows/Linux SDKs and corresponding source; 1.3.1 and later require Windows/Linux/HMOS SDK roles and corresponding source. Unknown, duplicate or missing roles are rejected. The application archives, three SDK archives, source and SHA256SUMS form seven release assets; application-update member whitelists stay unchanged.
 
-   ```bash
-   bash scripts/package-linux-release.sh \
-     --binary bin/x64/Release/AWJ \
-     --output-dir build/release-linux/1.0.6
-   ```
+### HMOS cross-build releases from 1.3.5
 
-   The script runs `7z t`, freshly extracts the archive, verifies every file hash, and launches extracted `AWJ --help`, so the executable bit is a release gate. Then run `scripts/package-release.ps1` exactly once on Windows with the native `-LinuxPackagePath` and `-LinuxArchivePath` (for example `\\wsl.localhost\<distro>\home\...`), explicit `-ManifestKeyId`, `-ManifestExpiresAtUtc`, the matching release public key/seed, and the preceding manifest public key when it differs. Windows creates `AWJ_Win.7z`, freshly extracts and hash-checks the native `AWJ_Linux.7z`, then stages the signed v2 manifest. v1 remains only for the 1.0.5 bridge. Upload the resulting assets; after public-download validation, commit only that already-generated manifest rather than rerunning packaging. The script rejects a signer outside the non-revoked keyring entry.
-5. GitHub Immutable Releases is enabled. Create a draft, attach and verify the complete asset set, then publish; verify tag, prerelease state, asset names, sizes, and hashes afterward. Publishing first and correcting later is not an option.
+Version 1.3.5 and later, with the exact `hmos-arm64-api26-clang23` profile, automatically use `cross-build` acceptance in the formal SDK entry. No per-version preview exception is needed; Windows/Linux remain `target-verified`.
 
-## 1.0.7 archive update-test prerelease
+- Preserve the clean exact tag, real Clang 23/Native 26 inputs and effective Release/IPO configuration, original static runtime, five codecs, seven actual target executables, three archive-extracted cross-linked consumers, exact C exports, full licenses, member whitelist and archive round-trip hashes.
+- The role remains `sdk:hmos-arm64-api26`, with `mode=formal`, `status=cross-linked` and `validation_tier=cross-build`. Target execution and loader are explicitly `not-run`. Passed build, link and archive checks do not claim device execution.
+- The build entry produces `hmos-build.json`; archive-extracted consumer linking produces `hmos-cross-link-consumers.json`. SDK-BUILD and the external receipt bind these ordinary-file attachments, their hashes and the same source/library. Re-extract and verify the final archive without rewriting earlier reports to match different output.
+- Package `VALIDATION.txt` explains the tier in both languages. This path does not require or accept JUnit, runner or loader reports pretending that target execution passed. Source, effective target configuration, Native/resource inputs and the actual compilation/linking process remain traceable.
+- The three SDKs and corresponding source retain their four roles. The seven public assets, signing, expiry, sequence, anti-replay and authenticated non-download upload verification remain unchanged.
 
-1. Create 1.0.7 from locked 1.0.6 source, changing only version, changelog, and release notes; its functional code must remain identical to 1.0.6.
-2. Build Windows assets on Windows and build/package Linux assets in a native Linux worktree from a clean 1.0.7 tag. Never compile or package across systems under `/mnt/...`.
-3. Publish a strictly higher v2 sequence with exactly `AWJ_Win.7z` and `AWJ_Linux.7z`; after public-download, hash, and signature validation, commit only the generated v2 manifest. Do not upload raw `AWJ.exe` or `AWJ.com`.
-4. The release notes must say that it is functionally identical to 1.0.6 and exists only for the 1.0.6→1.0.7 update test; normal users should continue to download 1.0.6. If a local test is run, use only an isolated copy from `bin/old-versions/1.0.6/`, never a VM or WSL updater E2E.
+## Publication and update compatibility
 
-## 1.0.9 updater/package-fix prerelease
+After all reviews and technical gates pass, push the exact source tag and prepare a GitHub Draft Release. Verify the title, channel, complete asset set, source and licenses before publishing. After upload, compare local final hashes with authenticated platform asset names, sizes, states and available digests; do not download uploaded assets or stream their contents for anonymous verification. Unperformed download or anonymous-access checks remain not-run. Publish signed update metadata matching those exact application assets. The version tag remains on the build source commit; later metadata-only commits do not move it.
 
-1. Starting with 1.0.9, the public Windows archive `AWJ_Win.7z` has a fixed, exact, flat four-file contract with no subdirectories or extra members:
+The development branch is `main`, with historical versions retained as tags. The old `master` compatibility endpoint has been retired; do not recreate dual-branch synchronization. Signing and anti-replay state follow the existing trusted-keyring process on `main`.
 
-   ```text
-   AWJ.exe
-   AWJ.com
-   LICENSE
-   NOTICE.txt
-   ```
-
-   `NOTICE.txt` consolidates build information, the third-party notices from `THIRD_PARTY_NOTICES.txt`, and the full third-party license texts required for distribution from `licenses/`. Do not place `.sha256` sidecars, `BUILD_INFO.txt`, `THIRD_PARTY_NOTICES.txt`, or `THIRD_PARTY_LICENSES/` inside the archive. The signed v2 manifest still binds the archive and each member by size and SHA-256, so in-package checksum sidecars are unnecessary.
-2. `AWJ_Linux.7z` is likewise fixed to the flat three-file set `AWJ`, `LICENSE`, and `NOTICE.txt`. Both `scripts/package-linux-release.sh` and `scripts/package-release.ps1` must verify the exact member set before 7z integrity, fresh extraction, per-file hashing, and smoke tests.
-3. For backward compatibility with 1.0.4–1.0.8 archives, the updater may skip only safe directory entries necessarily implied by signed file-member paths; directories themselves are not manifest members. Extra directories, traversal, links, special entries, duplicate/case-colliding members, and unsigned files remain fail-closed.
-4. Build 1.0.9 Windows and native-Linux assets from a clean `1.0.9` tag, sign a strictly increasing v2 sequence with the external release seed, and upload only `AWJ_Win.7z` and `AWJ_Linux.7z` to a prerelease. Commit the already-generated `update-manifest-v2.json` and signature only after public-download verification; never rerun packaging merely to re-sign.
-5. On native Windows, use an isolated copy of `bin/old-versions/1.0.6/` for the 1.0.6→1.0.9 updater E2E test, and retain the directory-entry regression test so the old 1.0.8 archive layout cannot regress again.
+See [update security](update-security.en.md) for signing and rotation. Versions 1.0.12 and earlier require a manual upgrade.

@@ -1,0 +1,766 @@
+import { CheckBox, LineEdit, ScrollView, ListView, TextEdit, Button } from "std-widgets.slint";
+import { DropRegion, TaskRow, LargeImageRow, UpdateHistoryRow, ComboOption, SoftComboBox, SoftButton, ParamHint, SlidingHighlight } from "studio_components.slint";
+import { StudioTheme } from "studio_theme.slint";
+
+struct QueueColumn { title: string, offset: length, width: length, shown: bool }
+
+// 手柄的命中区域比绘制线宽；绝对鼠标坐标避免列边界移动引起拖动累加。
+component ColumnResizer inherits Rectangle {
+    in property <color> line-color;
+    in property <length> resize-min: 40px;
+    in property <length> target-width;
+    callback resized(length);
+    callback context-menu-requested(length, length);
+
+    width: 8px;
+    background: transparent;
+    property <length> pressed-width;
+    property <length> grab-x;
+    property <bool> resizing: false;
+
+    separator := Rectangle {
+        // 使用物理像素并对齐窗口像素网格，避免高 DPI 放大和半像素抗锯齿显粗。
+        x: Math.round((root.absolute-position.x + (root.width - self.width) / 2) / 1phx)
+            * 1phx - root.absolute-position.x;
+        width: 1phx;
+        height: parent.height;
+        background: root.line-color;
+    }
+
+    resizer-touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: ew-resize;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.resizing = true;
+                root.pressed-width = root.target-width;
+                root.grab-x = self.absolute-position.x + self.mouse-x;
+            } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.context-menu-requested(self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y);
+            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                root.resizing = false;
+            }
+        }
+        moved => {
+            if (root.resizing && self.pressed) {
+                root.resized(clamp(root.pressed-width + self.absolute-position.x + self.mouse-x - root.grab-x,
+                                   root.resize-min, 4096px));
+            }
+        }
+    }
+}
+
+export component QueuePage inherits VerticalLayout {
+    in property <color> accent-soft;
+    in property <color> accent-strong;
+    callback browse-input();
+    callback browse-output();
+    callback cancel-conversion();
+    callback clear-tasks();
+    in-out property <int> collision-index;
+    in property <color> combo-bg;
+    in property <color> combo-bg-disabled;
+    in property <color> combo-bg-hover;
+    in property <color> combo-border;
+    in property <color> combo-border-hover;
+    in-out property <int> combo-close-generation;
+    callback combo-popup-finished();
+    callback combo-popup-requested();
+    in property <color> combo-selected-bg;
+    in property <length> control-button-height;
+    in property <length> control-button-width;
+    in property <bool> dark-mode;
+    in property <int> language-index;
+    property <length> path-label-width: root.language-index == 1 ? 90px : 78px;
+    in property <length> right-frame-inset: 0px;
+    property <length> queue-content-width: max(0px, root.width - 32px - root.right-frame-inset);
+    property <length> queue-option-width: max(option-strip-measure.preferred-width,
+        max(option-log-measure.preferred-width, max(option-delete-measure.preferred-width,
+        max(option-creation-measure.preferred-width, max(option-modification-measure.preferred-width,
+        option-access-measure.preferred-width)))));
+    property <length> options-single-row-width: root.queue-option-width * (root.timestamp-ui-visible ? 6 : 3) + (root.timestamp-ui-visible ? 50px : 20px);
+    property <length> options-two-row-width: root.queue-option-width * 3 + 20px;
+    // Fixed at their minimum-window sizes; surplus width stays to the right.
+    property <length> template-token-button-width: root.language-index == 1 ? 68px : 70px;
+    property <length> queue-selector-width: root.language-index == 1 ? 193px : 199px;
+    in property <color> field-bg;
+    in property <color> field-border;
+    in-out property <bool> force-terminate-supported;
+    in property <length> window-height;
+    in-out property <int> input-mode-index;
+    in-out property <string> input-path;
+    callback input-path-accepted(string);
+    callback input-path-dropped(DropEvent);
+    callback open-output();
+    callback open-queue-menu(int, length, length);
+    in-out property <string> output-dir;
+    callback output-path-accepted(string);
+    callback output-path-dropped(DropEvent);
+    in property <length> page-gap;
+    in property <color> panel-bg;
+    in property <color> panel-bg-soft;
+    in property <color> panel-border;
+    in property <length> parameter-control-width;
+    in-out property <bool> preserve-access-time;
+    in-out property <bool> preserve-creation-time;
+    in-out property <bool> preserve-modification-time;
+    in-out property <float> progress;
+    in property <brush> progress-fill;
+    in property <color> progress-track;
+    callback queue-drag-can-drop(DropEvent, int) -> DragAction;
+    pure callback queue-drag-data(int) -> data-transfer;
+    callback queue-drag-dropped(DropEvent, int) -> DragAction;
+    in-out property <int> queue-failed-count;
+    in-out property <bool> queue-failed-only;
+    in-out property <int> queue-format-index;
+    in-out property <int> queue-pending-count;
+    in property <string> queue-preset-description;
+    in-out property <int> queue-preset-index;
+    in property <[ComboOption]> queue-preset-options;
+    callback queue-preset-selected(int);
+    callback queue-row-pointer-event(int, int, int, float);
+    in-out property <int> queue-running-count;
+    in-out property <length> queue-index-width: 40px;
+    in-out property <length> queue-filename-width: 190px;
+    in-out property <length> queue-dir-width: 220px;
+    in-out property <length> queue-size-width: 120px;
+    in-out property <length> queue-output-size-width: 120px;
+    in-out property <length> queue-status-width: 104px;
+    in-out property <length> queue-log-width: 240px;
+    in-out property <bool> queue-index-visible: true;
+    in-out property <bool> queue-filename-visible: true;
+    in-out property <bool> queue-dir-visible: true;
+    in-out property <bool> queue-size-visible: true;
+    in-out property <bool> queue-output-size-visible: true;
+    in-out property <bool> queue-status-visible: true;
+    in-out property <bool> queue-log-visible: true;
+    callback open-column-menu(length, length);
+
+    // 同一组绝对列坐标用于表头与虚拟化行；隐藏列不留下间距，也不分摊剩余宽度。
+    private property <length> filename-x: root.queue-index-visible ? root.queue-index-width : 0px;
+    private property <length> dir-x: root.filename-x + (root.queue-filename-visible ? root.queue-filename-width : 0px);
+    private property <length> size-x: root.dir-x + (root.queue-dir-visible ? root.queue-dir-width : 0px);
+    private property <length> output-size-x: root.size-x + (root.queue-size-visible ? root.queue-size-width : 0px);
+    private property <length> status-x: root.output-size-x + (root.queue-output-size-visible ? root.queue-output-size-width : 0px);
+    private property <length> log-x: root.status-x + (root.queue-status-visible ? root.queue-status-width : 0px);
+    private property <length> columns-width: root.log-x + (root.queue-log-visible ? root.queue-log-width : 0px);
+    private property <[QueueColumn]> columns: [
+        { title: "#", offset: 0px, width: root.queue-index-width, shown: root.queue-index-visible },
+        { title: @tr("文件名"), offset: root.filename-x, width: root.queue-filename-width, shown: root.queue-filename-visible },
+        { title: @tr("目录"), offset: root.dir-x, width: root.queue-dir-width, shown: root.queue-dir-visible },
+        { title: @tr("源文件大小"), offset: root.size-x, width: root.queue-size-width, shown: root.queue-size-visible },
+        { title: @tr("输出大小"), offset: root.output-size-x, width: root.queue-output-size-width, shown: root.queue-output-size-visible },
+        { title: @tr("状态"), offset: root.status-x, width: root.queue-status-width, shown: root.queue-status-visible },
+        { title: @tr("输出或日志"), offset: root.log-x, width: root.queue-log-width, shown: root.queue-log-visible }
+    ];
+    function resize-column(index: int, width: length) {
+        if (index == 0) { root.queue-index-width = width; }
+        else if (index == 1) { root.queue-filename-width = width; }
+        else if (index == 2) { root.queue-dir-width = width; }
+        else if (index == 3) { root.queue-size-width = width; }
+        else if (index == 4) { root.queue-output-size-width = width; }
+        else if (index == 5) { root.queue-status-width = width; }
+        else if (index == 6) { root.queue-log-width = width; }
+    }
+    function clamp-horizontal-scroll() {
+        queue-list.content-x = clamp(queue-list.content-x,
+            min(0px, queue-list.visible-width - root.columns-width), 0px);
+    }
+    changed columns-width => { root.clamp-horizontal-scroll(); }
+    in-out property <int> queue-success-count;
+    callback retry-failed();
+    in-out property <bool> running;
+    in-out property <int> selected-queue-index;
+    in property <bool> selected-queue-valid;
+    callback start-conversion();
+    in-out property <string> status-text;
+    in-out property <bool> strip-metadata;
+    in property <[TaskRow]> task-rows;
+    in property <[TaskRow]> failed-task-rows;
+    pure callback failed-row-source-index(int) -> int;
+    in-out property <bool> template-date-selected;
+    in-out property <bool> template-hash8-selected;
+    in-out property <bool> template-params-selected;
+    in-out property <bool> template-rand-selected;
+    in-out property <bool> template-sha2568-selected;
+    in-out property <string> template-text;
+    in-out property <bool> template-time-selected;
+    in property <color> text-body;
+    in property <color> text-muted;
+    in property <color> text-soft;
+    in property <color> text-strong;
+    in property <bool> timestamp-ui-visible;
+    callback toggle-template-token(string);
+    in property <color> warning;
+    in property <length> window-width;
+    in-out property <bool> write-log;
+    in-out property <bool> delete-source;
+    property <string> log-help: @tr("同时写入运行日志与 CSV 报告（log/summery.csv）。");
+    property <string> delete-source-help: @tr("仅成功编码后立即移入回收站，不会永久删除；失败、取消或跳过时保留源文件。");
+
+    in property <int> external-drag-target: 0;
+    out property <[DropRegion]> drop-regions: [{ x: input-path-drop.absolute-position.x, y: input-path-drop.absolute-position.y, width: input-path-drop.width, height: input-path-drop.height }, { x: output-path-drop.absolute-position.x, y: output-path-drop.absolute-position.y, width: output-path-drop.width, height: output-path-drop.height }, { x: queue-table.absolute-position.x, y: queue-table.absolute-position.y, width: queue-table.width, height: queue-table.height }];
+
+    spacing: 8px;
+
+    Rectangle {
+        border-radius: 8px;
+        background: root.panel-bg;
+        border-color: root.panel-border;
+        border-width: 1px;
+        animate background, border-color { duration: 180ms; easing: ease-out; }
+
+        // Measure each localized checkbox without occupying layout space. The zero-sized host keeps
+        // these metrics out of the layout and accessibility tree.
+        Rectangle {
+            width: 0px;
+            height: 0px;
+            visible: false;
+            option-strip-measure := CheckBox { text: @tr("移除元数据"); }
+            option-log-measure := CheckBox { text: @tr("写入运行日志"); }
+            option-delete-measure := CheckBox { text: @tr("删除源文件"); }
+            option-creation-measure := CheckBox { text: @tr("保留创建时间"); }
+            option-modification-measure := CheckBox { text: @tr("保留修改时间"); }
+            option-access-measure := CheckBox { text: @tr("保留访问时间"); }
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            padding-right: 16px + root.right-frame-inset;
+            spacing: 8px;
+
+            VerticalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: @tr("输入路径"); width: root.path-label-width; color: root.text-body; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                    input-path-drop := DropArea {
+                        enabled: !root.running;
+                        min-width: 120px;
+                        horizontal-stretch: 1;
+                        height: root.control-button-height;
+                        can-drop(event) => { return DragAction.copy; }
+                        dropped(event) => { root.input-path-dropped(event); return DragAction.copy; }
+                        LineEdit { accessible-label: @tr("输入路径"); text <=> root.input-path; placeholder-text: @tr("输入图片文件或文件夹路径，回车加入队列"); enabled: !root.running; width: parent.width; height: parent.height; accepted(text) => { root.input-path-accepted(text); } }
+                        if root.external-drag-target == 1 || input-path-drop.has-drag: Rectangle { width: parent.width; height: parent.height; background: StudioTheme.drop-tint(root.dark-mode); border-color: StudioTheme.drop-border(root.dark-mode); border-width: 2px; border-radius: 4px; }
+                    }
+                    Rectangle {
+                        width: root.control-button-width * 2 + 10px;
+                        height: root.control-button-height;
+                        background: transparent;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            SoftComboBox { accessible-name: @tr("输入类型"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: @tr("文件"), enabled: true }, { text: @tr("文件夹"), enabled: true }]; current-index <=> root.input-mode-index; enabled: !root.running; width: root.control-button-width; height: root.control-button-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.accent-strong; }
+                            SoftButton { dark-mode: root.dark-mode; text: @tr("选择"); width: root.control-button-width; height: root.control-button-height; enabled: !root.running; clicked => { root.browse-input(); } }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: @tr("输出目录"); width: root.path-label-width; color: root.text-body; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                    output-path-drop := DropArea {
+                        enabled: !root.running;
+                        min-width: 120px;
+                        horizontal-stretch: 1;
+                        height: root.control-button-height;
+                        can-drop(event) => { return DragAction.copy; }
+                        dropped(event) => { root.output-path-dropped(event); return DragAction.copy; }
+                        LineEdit { accessible-label: @tr("输出目录"); text <=> root.output-dir; placeholder-text: @tr("默认与输入同目录"); enabled: !root.running; width: parent.width; height: parent.height; accepted(text) => { root.output-path-accepted(text); } }
+                        if root.external-drag-target == 2 || output-path-drop.has-drag: Rectangle { width: parent.width; height: parent.height; background: StudioTheme.drop-tint(root.dark-mode); border-color: StudioTheme.drop-border(root.dark-mode); border-width: 2px; border-radius: 4px; }
+                    }
+                    Rectangle {
+                        width: root.control-button-width * 2 + 10px;
+                        height: root.control-button-height;
+                        background: transparent;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            SoftButton { dark-mode: root.dark-mode; text: @tr("打开"); width: root.control-button-width; height: root.control-button-height; clicked => { root.open-output(); } }
+                            SoftButton { dark-mode: root.dark-mode; text: @tr("选择"); width: root.control-button-width; height: root.control-button-height; enabled: !root.running; clicked => { root.browse-output(); } }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: @tr("命名规则"); width: root.path-label-width; color: root.text-body; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                    LineEdit { accessible-label: @tr("命名规则"); text <=> root.template-text; // @tr 内的 {…} 是格式占位符，这里的花括号是要原样显示给用户的模板变量，必须转义成 {{ }}。
+                            placeholder-text: @tr("例：{{name}}_{{date}}"); enabled: !root.running; min-width: 120px; horizontal-stretch: 1; height: 38px; }
+                    Rectangle {
+                        width: root.control-button-width * 2 + 10px;
+                        height: 38px;
+                        background: transparent;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: @tr("重复处理"); width: root.language-index == 1 ? 78px : 64px; color: root.text-body; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                            SoftComboBox {
+                                accessible-name: @tr("重复处理");
+                                viewport-height: root.window-height;
+                                close-generation: root.combo-close-generation;
+                                popup-requested => { root.combo-popup-requested(); }
+                                popup-finished => { root.combo-popup-finished(); }
+                                model: [{ text: @tr("覆盖"), enabled: true }, { text: @tr("跳过"), enabled: true }, { text: @tr("追加时间"), enabled: true }, { text: @tr("追加随机"), enabled: true }, { text: @tr("追加序号"), enabled: true }];
+                                accessible-description: @tr("追加序号：同名时使用 name(1).ext、name(2).ext，不覆盖已有文件。");
+                                hover-help-text: @tr("追加序号：同名时使用 name(1).ext、name(2).ext，不覆盖已有文件。");
+                                hover-help-option-index: 4;
+                                current-index <=> root.collision-index;
+                                enabled: !root.running;
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                normal-background: root.combo-bg;
+                                hover-background: root.combo-bg-hover;
+                                disabled-background: root.combo-bg-disabled;
+                                selected-background: root.combo-selected-bg;
+                                normal-border: root.combo-border;
+                                hover-border: root.combo-border-hover;
+                                normal-text: root.text-body;
+                                disabled-text: root.text-soft;
+                                muted-text: root.text-muted;
+                                selected-text: root.accent-strong;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Rectangle { width: root.path-label-width + 2px; background: transparent; }
+                    SoftButton { dark-mode: root.dark-mode; text: @tr("参数"); width: root.template-token-button-width; height: 38px; enabled: !root.running; checkable: true; checked: root.template-params-selected; clicked => { root.toggle-template-token("{params}"); } }
+                    SoftButton { dark-mode: root.dark-mode; text: @tr("日期"); width: root.template-token-button-width; height: 38px; enabled: !root.running; checkable: true; checked: root.template-date-selected; clicked => { root.toggle-template-token("{date}"); } }
+                    SoftButton { dark-mode: root.dark-mode; text: @tr("时间"); width: root.template-token-button-width; height: 38px; enabled: !root.running; checkable: true; checked: root.template-time-selected; clicked => { root.toggle-template-token("{time}"); } }
+                    SoftButton { dark-mode: root.dark-mode; text: @tr("随机"); width: root.template-token-button-width; height: 38px; enabled: !root.running; checkable: true; checked: root.template-rand-selected; clicked => { root.toggle-template-token("{rand}"); } }
+                    SoftButton { dark-mode: root.dark-mode; text: @tr("哈希"); width: root.template-token-button-width; height: 38px; enabled: !root.running; checkable: true; checked: root.template-hash8-selected; clicked => { root.toggle-template-token("{hash8}"); } }
+                    SoftButton { dark-mode: root.dark-mode; text: "SHA"; width: root.template-token-button-width; height: 38px; enabled: !root.running; checkable: true; checked: root.template-sha2568-selected; clicked => { root.toggle-template-token("{sha2568}"); } }
+                }
+            }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Text { text: @tr("输出格式"); width: root.path-label-width; color: root.text-body; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                    queue-format := SoftComboBox { accessible-name: root.queue-format-index == 1 ? @tr("AVIF.png：实际编码为 AVIF，仅额外添加 .png 文件名后缀") : @tr("队列输出格式"); accessible-description: root.queue-format-index == 1 ? @tr("实际编码为 AVIF，仅额外添加 .png 文件名后缀") : ""; viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: "AVIF", enabled: true }, { text: "AVIF.png", enabled: true }, { text: "WebP", enabled: true }, { text: "JXL", enabled: true }, { text: "JPG", enabled: true }, { text: "PNG", enabled: true }]; current-index <=> root.queue-format-index; enabled: !root.running; width: root.queue-selector-width; height: root.control-button-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.accent-strong; hover-help-text: @tr("实际编码为 AVIF，仅额外添加 .png 文件名后缀"); hover-help-option-index: 1;
+                    }
+                    Text { text: @tr("预设"); width: 42px; color: root.text-body; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                    queue-preset := SoftComboBox { accessible-name: @tr("队列预设"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: root.queue-preset-options; current-index <=> root.queue-preset-index; enabled: !root.running; width: root.queue-selector-width; height: root.control-button-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.accent-strong; hover-help-text: root.queue-preset-description; hover-help-always: true; selection-accepted(index, click-x, click-y) => { root.queue-preset-selected(index); }
+                    }
+                }
+
+                if root.queue-content-width >= root.options-single-row-width: HorizontalLayout {
+                    spacing: 10px;
+                    CheckBox { text: @tr("移除元数据"); checked <=> root.strip-metadata; enabled: !root.running; width: root.queue-option-width; }
+                    CheckBox { text: @tr("写入运行日志"); accessible-description: root.log-help; checked <=> root.write-log; enabled: !root.running; width: root.queue-option-width; }
+                    CheckBox { text: @tr("删除源文件"); accessible-description: root.delete-source-help; checked <=> root.delete-source; enabled: !root.running; width: root.queue-option-width; }
+                    if root.timestamp-ui-visible: CheckBox { text: @tr("保留创建时间"); checked <=> root.preserve-creation-time; enabled: !root.running; width: root.queue-option-width; }
+                    if root.timestamp-ui-visible: CheckBox { text: @tr("保留修改时间"); checked <=> root.preserve-modification-time; enabled: !root.running; width: root.queue-option-width; }
+                    if root.timestamp-ui-visible: CheckBox { text: @tr("保留访问时间"); checked <=> root.preserve-access-time; enabled: !root.running; width: root.queue-option-width; }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+                if root.queue-content-width >= root.options-two-row-width && root.queue-content-width < root.options-single-row-width: VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        CheckBox { text: @tr("移除元数据"); checked <=> root.strip-metadata; enabled: !root.running; width: root.queue-option-width; }
+                        CheckBox { text: @tr("写入运行日志"); accessible-description: root.log-help; checked <=> root.write-log; enabled: !root.running; width: root.queue-option-width; }
+                        CheckBox { text: @tr("删除源文件"); accessible-description: root.delete-source-help; checked <=> root.delete-source; enabled: !root.running; width: root.queue-option-width; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    if root.timestamp-ui-visible: HorizontalLayout {
+                        spacing: 10px;
+                        CheckBox { text: @tr("保留创建时间"); checked <=> root.preserve-creation-time; enabled: !root.running; width: root.queue-option-width; }
+                        CheckBox { text: @tr("保留修改时间"); checked <=> root.preserve-modification-time; enabled: !root.running; width: root.queue-option-width; }
+                        CheckBox { text: @tr("保留访问时间"); checked <=> root.preserve-access-time; enabled: !root.running; width: root.queue-option-width; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                }
+                if root.queue-content-width >= root.queue-option-width * 2 + 10px && root.queue-content-width < root.options-two-row-width: VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        CheckBox { text: @tr("移除元数据"); checked <=> root.strip-metadata; enabled: !root.running; width: root.queue-option-width; }
+                        CheckBox { text: @tr("写入运行日志"); accessible-description: root.log-help; checked <=> root.write-log; enabled: !root.running; width: root.queue-option-width; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        CheckBox { text: @tr("删除源文件"); accessible-description: root.delete-source-help; checked <=> root.delete-source; enabled: !root.running; width: root.queue-option-width; }
+                        if root.timestamp-ui-visible: CheckBox { text: @tr("保留创建时间"); checked <=> root.preserve-creation-time; enabled: !root.running; width: root.queue-option-width; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    if root.timestamp-ui-visible: HorizontalLayout {
+                        spacing: 10px;
+                        CheckBox { text: @tr("保留修改时间"); checked <=> root.preserve-modification-time; enabled: !root.running; width: root.queue-option-width; }
+                        CheckBox { text: @tr("保留访问时间"); checked <=> root.preserve-access-time; enabled: !root.running; width: root.queue-option-width; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                }
+                if root.queue-content-width < root.queue-option-width * 2 + 10px: VerticalLayout {
+                    spacing: 6px;
+                    CheckBox { text: @tr("移除元数据"); checked <=> root.strip-metadata; enabled: !root.running; width: root.queue-option-width; }
+                    CheckBox { text: @tr("写入运行日志"); accessible-description: root.log-help; checked <=> root.write-log; enabled: !root.running; width: root.queue-option-width; }
+                    CheckBox { text: @tr("删除源文件"); accessible-description: root.delete-source-help; checked <=> root.delete-source; enabled: !root.running; width: root.queue-option-width; }
+                    if root.timestamp-ui-visible: CheckBox { text: @tr("保留创建时间"); checked <=> root.preserve-creation-time; enabled: !root.running; width: root.queue-option-width; }
+                    if root.timestamp-ui-visible: CheckBox { text: @tr("保留修改时间"); checked <=> root.preserve-modification-time; enabled: !root.running; width: root.queue-option-width; }
+                    if root.timestamp-ui-visible: CheckBox { text: @tr("保留访问时间"); checked <=> root.preserve-access-time; enabled: !root.running; width: root.queue-option-width; }
+                }
+
+                HorizontalLayout {
+                spacing: root.page-gap;
+                SoftButton { dark-mode: root.dark-mode; text: root.running ? (root.force-terminate-supported ? @tr("强制终止") : @tr("停止任务")) : @tr("开始转换"); variant: root.running && root.force-terminate-supported ? "danger" : "action"; height: 42px; enabled: true; horizontal-stretch: 1; clicked => { root.start-conversion(); } }
+                if root.force-terminate-supported: SoftButton { dark-mode: root.dark-mode; text: @tr("停止任务"); variant: "outline"; height: 42px; enabled: root.running; horizontal-stretch: 1; clicked => { root.cancel-conversion(); } }
+                SoftButton { dark-mode: root.dark-mode; text: @tr("清空队列"); variant: "danger"; height: 42px; enabled: !root.running; horizontal-stretch: 1; clicked => { root.clear-tasks(); } }
+            }
+
+        }
+    }
+
+    queue-panel := Rectangle {
+        property <length> detail-height: min(154px, max(48px, queue-table.height - 42px));
+        border-radius: 8px;
+        background: root.panel-bg;
+        border-color: root.panel-border;
+        border-width: 1px;
+        min-height: 170px;
+        vertical-stretch: 1;
+        animate background, border-color { duration: 180ms; easing: ease-out; }
+
+        VerticalLayout {
+            padding: 10px;
+            padding-right: 10px + root.right-frame-inset;
+            spacing: 6px;
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 10px;
+                Text {
+                    text: @tr("待处理 ") + root.queue-pending-count + @tr("  ·  处理中 ") + root.queue-running-count + @tr("  ·  成功 ") + root.queue-success-count + @tr("  ·  失败 ") + root.queue-failed-count;
+                    color: root.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                CheckBox {
+                    text: @tr("仅看失败");
+                    checked <=> root.queue-failed-only;
+                    enabled: root.task-rows.length > 0;
+                    toggled => {
+                        if (root.queue-failed-only && root.selected-queue-valid && root.task-rows[root.selected-queue-index].state != 3) {
+                            root.selected-queue-index = -1;
+                        }
+                    }
+                }
+                SoftButton {
+                    dark-mode: root.dark-mode;
+                    text: @tr("重试失败");
+                    height: 32px;
+                    width: 86px;
+                    enabled: !root.running && root.queue-failed-count > 0;
+                    clicked => { root.retry-failed(); }
+                }
+            }
+
+            queue-table := Rectangle {
+                property <length> list-top: root.selected-queue-valid ? queue-panel.detail-height : 34px;
+                animate list-top { duration: 180ms; easing: ease-out; }
+                vertical-stretch: 1;
+                min-height: 0px;
+                preferred-height: 0px;
+                border-radius: 4px;
+                background: root.dark-mode ? #202020 : #ffffff;
+                border-width: 0px;
+                clip: true;
+                animate background, border-color { duration: 180ms; easing: ease-out; }
+
+
+                queue-header := Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 34px;
+                    background: root.field-bg;
+                    clip: true;
+                    animate background { duration: 180ms; easing: ease-out; }
+                    header-touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        pointer-event(event) => {
+                            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                                root.open-column-menu(self.absolute-position.x + self.mouse-x,
+                                    self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                    }
+                    // 表头只跟随列表的水平偏移，垂直滚动仍保留固定表头。
+                    header-content := Rectangle {
+                        x: queue-list.content-x;
+                        width: max(root.columns-width, queue-header.width);
+                        height: parent.height;
+                        // 固定数量的委托保留正在拖动的 TouchArea，列状态变化只更新属性。
+                        for index in 7: Rectangle {
+                            property <QueueColumn> column: root.columns[index];
+                            x: self.column.offset;
+                            width: self.column.width;
+                            height: parent.height;
+                            visible: self.column.shown;
+                            header-label := Text {
+                                x: 10px;
+                                width: max(0px, parent.width - 20px);
+                                height: parent.height;
+                                text: parent.column.title;
+                                color: root.text-muted;
+                                font-size: 12px;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            ColumnResizer {
+                                x: parent.width - self.width / 2;
+                                height: parent.height;
+                                resize-min: index == 0 ? 24px : 40px;
+                                target-width: parent.column.width;
+                                line-color: StudioTheme.queue-separator(root.dark-mode);
+                                resized(w) => { root.resize-column(index, w); }
+                                context-menu-requested(x, y) => { root.open-column-menu(x, y); }
+                            }
+                        }
+                    }
+                }
+
+                queue-viewport := Rectangle {
+                    property <int> hovered-row: -1;
+                    x: 0px;
+                    y: queue-table.list-top;
+                    width: parent.width;
+                    height: max(0px, parent.height - self.y);
+                    background: root.dark-mode ? #202020 : #ffffff;
+                    clip: true;
+
+                    // The unused table surface appends external drops; row
+                    // DropAreas above it keep their internal reorder targets.
+                    DropArea {
+                        width: parent.width;
+                        height: parent.height;
+                        can-drop(event) => { return root.queue-drag-can-drop(event, root.task-rows.length); }
+                        dropped(event) => { return root.queue-drag-dropped(event, root.task-rows.length); }
+                    }
+
+                    if root.task-rows.length == 0 || (root.queue-failed-only && root.queue-failed-count == 0): DropArea {
+                        width: parent.width;
+                        height: parent.height;
+                        can-drop(event) => { return root.queue-drag-can-drop(event, root.task-rows.length); }
+                        dropped(event) => { return root.queue-drag-dropped(event, root.task-rows.length); }
+                        Text {
+                            text: root.task-rows.length == 0 ? @tr("队列为空") : @tr("没有失败项");
+                            color: root.text-muted;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    queue-list := ListView {
+                 width: parent.width;
+                 height: parent.height;
+                 content-width: max(root.columns-width, self.visible-width);
+                 horizontal-scrollbar-policy: as-needed;
+                 changed visible-width => { root.clamp-horizontal-scroll(); }
+                 accessible-role: list;
+                 accessible-label: @tr("编码任务");
+                 accessible-item-count: root.queue-failed-only ? root.queue-failed-count : root.task-rows.length;
+                 for row[index] in (root.queue-failed-only ? root.failed-task-rows : root.task-rows): Rectangle {
+                     property <int> source-index: root.queue-failed-only ? root.failed-row-source-index(index) : index;
+                     width: max(root.columns-width, queue-list.visible-width);
+                     height: 34px;
+                     drop-row := DropArea {
+                     property <length> hover-y: 0px;
+                     property <int> source-index: parent.source-index;
+                     property <int> drop-index: self.source-index + (drop-row.hover-y > drop-row.height / 2 ? 1 : 0);
+                     width: parent.width;
+                     height: 34px;
+                     can-drop(event) => {
+                         drop-row.hover-y = event.position.y;
+                         return root.queue-drag-can-drop(event, drop-row.drop-index);
+                     }
+                     dropped(event) => {
+                         return root.queue-drag-dropped(event, drop-row.drop-index);
+                     }
+                     row-drag := DragArea {
+                         changed dragging => {
+                             if (self.dragging) { root.queue-row-pointer-event(drop-row.source-index, 0, 4, 0); }
+                         }
+                         enabled: !root.running && !row.locked;
+                         allow-move: !root.running && !row.locked;
+                         data: root.queue-drag-data(drop-row.source-index);
+                         opacity: row-drag.dragging ? 0.45 : 1.0;
+                         Rectangle {
+                             width: parent.width;
+                             height: parent.height;
+                             background: root.selected-queue-index == drop-row.source-index ? root.accent-soft : (drop-row.has-drag ? (root.dark-mode ? #303030 : #e7f1ff) : (index / 2 * 2 == index ? (root.dark-mode ? #272727 : #f4f8fe) : transparent));
+                             border-radius: 3px;
+                             accessible-role: list-item;
+                             accessible-label: row.filename + "，" + row.status;
+                             accessible-item-selectable: true;
+                             accessible-item-selected: root.selected-queue-index == drop-row.source-index;
+                             animate y, background { duration: 190ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+                             for column-index in 7: Rectangle {
+                                 property <QueueColumn> column: root.columns[column-index];
+                                 x: self.column.offset;
+                                 width: self.column.width;
+                                 height: parent.height;
+                                 visible: self.column.shown;
+                                 clip: true;
+                                 cell-label := Text {
+                                     x: 10px;
+                                     width: max(0px, parent.width - 20px);
+                                     height: parent.height;
+                                     text: [row.order, row.filename, row.folder, row.size,
+                                         row.output-size.is-empty ? "-" : row.output-size, row.status,
+                                         row.output.is-empty ? row.log : row.output][column-index];
+                                     color: (column-index == 5 || column-index == 6) && row.warning ? root.warning
+                                         : (column-index == 1 || column-index == 5 ? root.text-body : root.text-muted);
+                                     font-size: 12px;
+                                     horizontal-alignment: left;
+                                     vertical-alignment: center;
+                                     overflow: elide;
+                                 }
+                             }
+                             row-touch := TouchArea {
+                                 width: parent.width;
+                                 height: parent.height;
+                                 changed has-hover => {
+                                     if (self.has-hover) {
+                                         queue-viewport.hovered-row = index;
+                                     } else if (queue-viewport.hovered-row == index) {
+                                         queue-viewport.hovered-row = -1;
+                                     }
+                                 }
+                                 pointer-event(event) => {
+                                     // 选中与详情由 C++ 侧在 up 事件处理：那里能读到
+                                     // drag_reordered，避免拖动排序后的释放误开详情。
+                                     if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                                         root.open-queue-menu(drop-row.source-index, row-touch.absolute-position.x + row-touch.mouse-x, row-touch.absolute-position.y + row-touch.mouse-y);
+                                     }
+                                     root.queue-row-pointer-event(
+                                         drop-row.source-index,
+                                         event.button == PointerEventButton.left ? 0 : (event.button == PointerEventButton.right ? 1 : 2),
+                                         event.kind == PointerEventKind.down ? 0 : (event.kind == PointerEventKind.up ? 1 : (event.kind == PointerEventKind.move ? 2 : 3)),
+                                         row-touch.mouse-y / 1px
+                                     );
+                                 }
+                             }
+                         }
+                     }
+                     if drop-row.has-drag: Rectangle {
+                         y: drop-row.hover-y > drop-row.height / 2 ? parent.height - 2px : 0px;
+                         width: parent.width;
+                         height: 2px;
+                         background: root.accent-strong;
+                         border-radius: 1px;
+                     }
+                     }
+                 }
+                    }
+
+                    Rectangle {
+                        y: queue-list.content-y;
+                        width: queue-list.visible-width;
+                        if queue-viewport.hovered-row >= 0: queue-hover-highlight := SlidingHighlight {
+                            y: queue-viewport.hovered-row * 34px;
+                            width: parent.width;
+                            height: 34px;
+                            border-radius: 3px;
+                            background: root.dark-mode ? #ffffff16 : #0d6efd14;
+                        }
+                    }
+                }
+
+            }
+
+            Rectangle {
+                height: 10px;
+                border-radius: 5px;
+                background: root.progress-track;
+                clip: true;
+                animate background { duration: 180ms; easing: ease-out; }
+                Rectangle {
+                    x: 0px;
+                    width: max(0px, min(parent.width, parent.width * root.progress));
+                    height: parent.height;
+                    border-radius: 5px;
+                    background: root.progress-fill;
+                    animate width, background { duration: 160ms; easing: ease-out; }
+                }
+            }
+
+            Text { text: @tr("总进度：") + root.status-text; color: root.text-muted; font-size: 12px; overflow: elide; }
+        }
+
+        if root.external-drag-target == 3: Rectangle {
+            x: queue-table.x; y: queue-table.y;
+            width: queue-table.width; height: queue-table.height;
+            border-radius: 4px;
+            background: StudioTheme.drop-tint-soft(root.dark-mode); border-color: StudioTheme.drop-border(root.dark-mode); border-width: 2px;
+        }
+
+        if root.selected-queue-valid: queue-detail := Rectangle {
+            x: 10px;
+            y: 50px;
+            width: parent.width - 20px;
+            height: queue-panel.detail-height;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.panel-border;
+            background: root.panel-bg-soft;
+            clip: true;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+                    Text {
+                        text: root.task-rows[root.selected-queue-index].filename + " · " + root.task-rows[root.selected-queue-index].status;
+                        color: root.text-strong;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    SoftButton {
+                        dark-mode: root.dark-mode;
+                        text: "×";
+                        accessible-name: @tr("关闭详情");
+                        width: 30px;
+                        height: 28px;
+                        clicked => { root.selected-queue-index = -1; }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: @tr("输入：") + root.task-rows[root.selected-queue-index].input-path; color: root.text-body; font-size: 12px; wrap: word-wrap; }
+                        Text { text: @tr("输出：") + (root.task-rows[root.selected-queue-index].output-path.is-empty ? @tr("尚未生成") : root.task-rows[root.selected-queue-index].output-path); color: root.text-body; font-size: 12px; wrap: word-wrap; }
+                        Text { text: @tr("编码器：") + (root.task-rows[root.selected-queue-index].encoder.is-empty ? @tr("尚未确定") : root.task-rows[root.selected-queue-index].encoder) + @tr("  ·  线程：") + (root.task-rows[root.selected-queue-index].threads.is-empty ? "-" : root.task-rows[root.selected-queue-index].threads); color: root.text-body; font-size: 12px; wrap: word-wrap; }
+                        Text { text: @tr("阶段：") + (root.task-rows[root.selected-queue-index].stage-timings.is-empty ? @tr("尚无数据") : root.task-rows[root.selected-queue-index].stage-timings); color: root.text-body; font-size: 12px; wrap: word-wrap; }
+                        Text { text: @tr("错误/日志：") + (root.task-rows[root.selected-queue-index].log.is-empty ? @tr("无") : root.task-rows[root.selected-queue-index].log); color: root.task-rows[root.selected-queue-index].state == 3 ? root.warning : root.text-muted; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+            }
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.selected-queue-index = -1; }
+            }
+        }
+    }
+}

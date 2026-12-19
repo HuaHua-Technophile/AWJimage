@@ -1,43 +1,198 @@
 module;
+#include "../compat/stdlib_compat.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sched.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#endif
 
 #include <scn/scan.h>
+#include <cstdio>
+#include <cstdlib>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cwctype>
-#include <expected>
 #include <filesystem>
-#include <format>
+#include <functional>
 #include <limits>
 #include <new>
 #include <optional>
-#include <print>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
+#include <utility>
 
 export module awj.config;
 
+export import awj.avif_layers;
 import awj.encoding_defaults;
 import awj.visual_quality;
 
 export namespace awj {
 
-enum class OutputFormat { png, avif, webp, jxl, jpgli };
+enum class Language { system, zh, en };
+bool system_chinese() noexcept {
+#ifdef _WIN32
+  return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+#else
+  for (auto key : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
+    if (const char* lang = std::getenv(key); lang && *lang)
+      return std::string_view{lang}.starts_with("zh");
+  }
+  return false;
+#endif
+}
+std::optional<Language> parse_language(std::wstring_view s) {
+  if (s == L"auto") return Language::system;
+  if (s == L"zh") return Language::zh;
+  if (s == L"en") return Language::en;
+  return std::nullopt;
+}
+inline std::atomic<bool> cli_chinese{system_chinese()};
+inline bool cli_binary_output = false;
+inline bool cli_worker_output = false;
+
+const char* message(const char* zh, const char* en) noexcept {
+  return cli_chinese ? zh : en;
+}
+template<class... Args>
+std::string message_format(awj::compat::format_string<Args...> zh, awj::compat::format_string<Args...> en, Args&&... args) {
+  return awj::compat::format(cli_chinese ? zh : en, std::forward<Args>(args)...);
+}
+
+enum class OutputFormat { png, avif, webp, jxl, jpg };
 enum class BackendMode { native };
 enum class OutputPolicy { normal, shell };
 enum class CollisionMode { overwrite, skip, suffix_time, suffix_random, suffix_number };
-enum class ChromaMode { auto_keep, yuv444, yuv422, yuv420 };
+// Stable persisted selection values; never reinterpret them as filtered UI rows.
+enum class ChromaMode { auto_keep = 0, yuv444 = 1, yuv422 = 2, yuv420 = 3, yuv400 = 4 };
 // AVIF 的颜色表示与 YUV 4:2:0/4:2:2/4:4:4 采样是两件事。
-enum class AvifColorRepresentation { yuv, source, rgb_identity };
-enum class AvifEncoderMode { automatic, svt, aom, zenrav1e };
+enum class ColorRepresentation { yuv, source, rgb_identity, xyb, automatic };
+
+constexpr ColorRepresentation default_color(OutputFormat format) noexcept {
+  return format == OutputFormat::jxl ? ColorRepresentation::xyb : ColorRepresentation::yuv;
+}
+
+constexpr ColorRepresentation color_from_index(OutputFormat format, int index) noexcept {
+  if (index == 1) return ColorRepresentation::source;
+  if (index == 2) return format == OutputFormat::jpg ? ColorRepresentation::xyb : ColorRepresentation::rgb_identity;
+  return default_color(format);
+}
+
+constexpr int color_index(OutputFormat format, ColorRepresentation color) noexcept {
+  return color == ColorRepresentation::source ? 1 : color == color_from_index(format, 2) ? 2 : 0;
+}
+
+constexpr bool supports_color_selection(OutputFormat format) noexcept {
+  return format == OutputFormat::jpg || format == OutputFormat::avif || format == OutputFormat::jxl;
+}
+
+// Format-level capability only: config must not depend on the codec module.
+constexpr bool supports_chroma_selection(OutputFormat format) noexcept {
+  return format == OutputFormat::avif || format == OutputFormat::jpg;
+}
+
+constexpr bool supports_chroma_mode(
+    OutputFormat format, ChromaMode mode,
+    ColorRepresentation representation = ColorRepresentation::yuv) noexcept {
+  if (mode == ChromaMode::auto_keep) return true;
+  if (!supports_chroma_selection(format)) return false;
+  if (mode == ChromaMode::yuv444) return true;
+  if (format == OutputFormat::avif &&
+      representation == ColorRepresentation::rgb_identity) return false;
+  return mode == ChromaMode::yuv422 || mode == ChromaMode::yuv420 ||
+         (format == OutputFormat::avif && mode == ChromaMode::yuv400);
+}
+
+// UI/config-cache migration only. Explicit CLI and preset requests are validated,
+// not normalized, so an unsupported requested mode remains an error.
+constexpr int normalize_chroma_selection_index(
+    OutputFormat format, int index,
+    ColorRepresentation representation = ColorRepresentation::yuv) noexcept {
+  return index >= 0 && index <= 4 &&
+                 supports_chroma_mode(format, static_cast<ChromaMode>(index), representation)
+             ? index : 0;
+}
+
+enum class AvifEncoderMode { automatic, aom = 2 };
 enum class AlphaModePolicy { force, automatic, off };
-enum class ImageSizeLimitMode { automatic, none, manual };
+enum class GainMapMode { off, auto16, auto4, auto_full, force16, force4, force_full };
+inline constexpr std::array<std::string_view, 7> gain_map_names{
+    "off", "auto-1/16", "auto-1/4", "auto-full", "force-1/16", "force-1/4", "force-full"};
+
+constexpr bool gain_map_forced(GainMapMode mode) noexcept {
+  return mode >= GainMapMode::force16;
+}
+constexpr int gain_map_divisor(GainMapMode mode) noexcept {
+  return mode == GainMapMode::auto_full || mode == GainMapMode::force_full ? 1 :
+         mode == GainMapMode::auto4 || mode == GainMapMode::force4 ? 2 : 4;
+}
+constexpr std::string_view gain_map_name(GainMapMode mode) noexcept {
+  const auto i = static_cast<std::size_t>(mode);
+  return gain_map_names[i < gain_map_names.size() ? i : 1];
+}
+constexpr std::optional<GainMapMode> parse_gain_map(std::string_view name) noexcept {
+  for (std::size_t i = 0; i < gain_map_names.size(); ++i)
+    if (name == gain_map_names[i]) return static_cast<GainMapMode>(i);
+  return std::nullopt;
+}
+enum class AvifAnimationTune { automatic, ssim, psnr };
+
+constexpr std::wstring_view avif_animation_tune_name(AvifAnimationTune tune) noexcept {
+  return tune == AvifAnimationTune::ssim ? L"ssim" : tune == AvifAnimationTune::psnr ? L"psnr" : L"auto";
+}
+enum class ImageSizeLimitMode { automatic, none, manual, upscale, downscale, fixed };
+
+constexpr bool manual_image_size_mode(ImageSizeLimitMode mode) noexcept {
+  return mode != ImageSizeLimitMode::automatic && mode != ImageSizeLimitMode::none;
+}
+
+constexpr int image_size_mode_index(ImageSizeLimitMode mode) noexcept {
+  switch (mode) {
+    case ImageSizeLimitMode::none: return 1;
+    case ImageSizeLimitMode::upscale: return 2;
+    case ImageSizeLimitMode::manual:
+    case ImageSizeLimitMode::downscale: return 3;
+    case ImageSizeLimitMode::fixed: return 4;
+    default: return 0;
+  }
+}
+
+constexpr ImageSizeLimitMode image_size_mode_from_index(int index) noexcept {
+  switch (index) {
+    case 1: return ImageSizeLimitMode::none;
+    case 2: return ImageSizeLimitMode::upscale;
+    case 3: return ImageSizeLimitMode::downscale;
+    case 4: return ImageSizeLimitMode::fixed;
+    default: return ImageSizeLimitMode::automatic;
+  }
+}
+
+constexpr std::string_view image_size_mode_name(ImageSizeLimitMode mode) noexcept {
+  switch (mode) {
+    case ImageSizeLimitMode::none: return "none";
+    case ImageSizeLimitMode::manual: return "manual";
+    case ImageSizeLimitMode::upscale: return "upscale";
+    case ImageSizeLimitMode::downscale: return "downscale";
+    case ImageSizeLimitMode::fixed: return "fixed";
+    default: return "auto";
+  }
+}
 
 struct ImageSizeLimit {
   ImageSizeLimitMode mode{ImageSizeLimitMode::automatic};
@@ -45,6 +200,22 @@ struct ImageSizeLimit {
   std::optional<int> max_height{};
   std::optional<int> max_long_edge{};
   std::optional<int> max_short_edge{};
+  std::optional<double> scale_percent{};
+};
+
+struct ImageGeometryPlan {
+  std::size_t source_width{}, source_height{};
+  std::size_t content_width{}, content_height{};
+  std::size_t canvas_width{}, canvas_height{};
+  std::size_t offset_x{}, offset_y{};
+
+  bool resamples() const noexcept {
+    return content_width != source_width || content_height != source_height;
+  }
+  bool pads() const noexcept {
+    return content_width != canvas_width || content_height != canvas_height;
+  }
+  bool changes() const noexcept { return resamples() || pads(); }
 };
 
 constexpr int automatic_thread_budget(unsigned hardware) noexcept {
@@ -63,8 +234,70 @@ constexpr int automatic_thread_budget(unsigned hardware) noexcept {
   return static_cast<int>(hardware - 1);
 }
 
+unsigned available_processor_count() noexcept {
+  const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+#ifdef _WIN32
+  DWORD_PTR process_mask{}, system_mask{};
+  if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) && process_mask) {
+    return std::min(hardware, static_cast<unsigned>(std::popcount(process_mask)));
+  }
+#else
+  cpu_set_t allowed{};
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+    const auto count = CPU_COUNT(&allowed);
+    if (count > 0) return std::min(hardware, static_cast<unsigned>(count));
+  }
+#endif
+  return hardware;
+}
+
 int default_max_jobs() noexcept {
-  return automatic_thread_budget(std::thread::hardware_concurrency());
+  return automatic_thread_budget(available_processor_count());
+}
+
+// shortcut: Windows CPU IDs refer to the current processor group; extend only when multi-group selection is needed.
+constexpr unsigned cpu_affinity_capacity() noexcept {
+#ifdef _WIN32
+  return sizeof(DWORD_PTR) * 8;
+#else
+  return CPU_SETSIZE;
+#endif
+}
+
+awj::compat::expected<void, std::string> apply_cpu_affinity(const std::vector<unsigned>& cpus) {
+  if (cpus.empty()) return {};
+#ifdef _WIN32
+  DWORD_PTR allowed{}, system{}, requested{};
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) || !allowed)
+    return awj::compat::unexpected{awj::message("无法读取进程 CPU 亲和性。", "Cannot read process CPU affinity.")};
+  for (const auto cpu : cpus) {
+    if (cpu >= cpu_affinity_capacity() || !(allowed & (DWORD_PTR{1} << cpu)))
+      return awj::compat::unexpected{awj::message_format("CPU {} 不在进程允许的 CPU 集合内。",
+        "CPU {} is outside the process affinity mask.", cpu)};
+    requested |= DWORD_PTR{1} << cpu;
+  }
+  if (!SetProcessAffinityMask(GetCurrentProcess(), requested))
+    return awj::compat::unexpected{awj::message_format("无法设置 CPU 亲和性，Windows 错误 {}。",
+        "Cannot set CPU affinity. Windows error {}.", GetLastError())};
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) || allowed != requested)
+    return awj::compat::unexpected{awj::message("CPU 亲和性回读与请求不一致。", "Applied CPU affinity differs from the requested mask.")};
+#else
+  cpu_set_t allowed{}, requested{};
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+    return awj::compat::unexpected{awj::message("无法读取进程 CPU 亲和性。", "Cannot read process CPU affinity.")};
+  CPU_ZERO(&requested);
+  for (const auto cpu : cpus) {
+    if (cpu >= cpu_affinity_capacity() || !CPU_ISSET(cpu, &allowed))
+      return awj::compat::unexpected{awj::message_format("CPU {} 不在进程允许的 CPU 集合内。",
+        "CPU {} is outside the process affinity mask.", cpu)};
+    CPU_SET(cpu, &requested);
+  }
+  if (sched_setaffinity(0, sizeof(requested), &requested) != 0)
+    return awj::compat::unexpected{awj::message("无法设置 CPU 亲和性。", "Cannot set CPU affinity.")};
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || !CPU_EQUAL(&allowed, &requested))
+    return awj::compat::unexpected{awj::message("CPU 亲和性回读与请求不一致。", "Applied CPU affinity differs from the requested mask.")};
+#endif
+  return {};
 }
 
 constexpr int default_quality_for(OutputFormat format) noexcept {
@@ -75,7 +308,7 @@ constexpr int default_quality_for(OutputFormat format) noexcept {
       return encoding_defaults::default_webp_quality;
     case OutputFormat::jxl:
       return encoding_defaults::default_jxl_quality;
-    case OutputFormat::jpgli:
+    case OutputFormat::jpg:
       return encoding_defaults::default_jpegli_quality;
     case OutputFormat::avif:
     default:
@@ -89,7 +322,7 @@ constexpr int default_speed_for(OutputFormat format) noexcept {
       return encoding_defaults::default_native_speed;
     case OutputFormat::jxl:
       return encoding_defaults::default_jxl_native_speed;
-    case OutputFormat::jpgli:
+    case OutputFormat::jpg:
       return encoding_defaults::default_jpegli_native_speed;
     case OutputFormat::avif:
       return encoding_defaults::default_avif_native_speed;
@@ -117,15 +350,13 @@ struct AppConfig {
   BackendMode backend{BackendMode::native};
   OutputFormat output_format{OutputFormat::avif};
   OutputPolicy output_policy{OutputPolicy::normal};
-  CollisionMode collision_mode{CollisionMode::overwrite};
+  CollisionMode collision_mode{CollisionMode::suffix_number};
   ChromaMode chroma_mode{ChromaMode::auto_keep};
-  AvifColorRepresentation avif_color_representation{
-      AvifColorRepresentation::yuv};
+  ColorRepresentation color_representation{ColorRepresentation::automatic};
   AvifEncoderMode avif_encoder{AvifEncoderMode::automatic};
   // AVIF 文件内容不变，只把完整输出后缀写成 .avif.png。
   bool append_png_suffix{};
   AlphaModePolicy alpha_policy{AlphaModePolicy::automatic};
-  bool enable_experimental_encoders{true};
   bool experimental_clamped_grid_padding{
       encoding_defaults::default_experimental_clamped_grid_padding};
   int quality{default_quality_for(output_format)};
@@ -134,33 +365,35 @@ struct AppConfig {
   std::optional<int> speed{};
   int jpegli_progressive_level{2};
   bool jpegli_optimize_huffman{true};
-  bool jpegli_xyb{};
+  GainMapMode gain_map{GainMapMode::auto16};
+  AvifAnimationTune avif_animation_tune{AvifAnimationTune::automatic};
+  int avif_animation_keyframe{};
+  AvifLayerConfig avif_layers{};
+  bool jxl_jpeg_lossless{true};
   int max_jobs{default_max_jobs()};
+  // CLI session only; apply before creating pipeline workers.
+  std::vector<unsigned> cpu_affinity{};
   std::uint64_t memory_limit_bytes{
        encoding_defaults::default_memory_limit_bytes};
+  // Session only: overrides automatic/manual admission without erasing the value.
+  bool unlock_memory_limit{false};
   int encode_timeout_minutes{
       encoding_defaults::default_encode_timeout_minutes};
   bool allow_wic_fallback{default_allow_wic_fallback_for_platform()};
-  std::optional<int> svtav1hdr_crf{};
-  std::optional<int> svtav1hdr_preset{};
-  std::string svtav1hdr_tune{
-      std::string{encoding_defaults::default_svtav1hdr_tune}};
-  std::optional<int> svtav1hdr_keyint{};
-  std::vector<std::wstring> svtav1hdr_params{};
   std::optional<int> color_primaries{};
   std::optional<int> transfer_characteristics{};
   std::optional<int> matrix_coefficients{};
   std::optional<int> color_range{};
-  std::wstring mastering_display{};
-  std::wstring content_light{};
   // 默认在视觉质量搜索未达标时交付最接近候选；未启用 visual-quality 时该值
   // 不参与编码，保持 UI、CLI 与 worker 的默认一致。
   bool visual_quality_fallback{
       encoding_defaults::default_visual_quality_fallback};
-  bool visual_quality_gpu{true};
   bool strip_metadata{false};
+  // Compatibility alias: either true enables both awj.log and summery.csv.
   bool write_summary{false};
   bool write_log{false};
+  // Application file queues only; never used by SDK memory encoding.
+  bool delete_source{false};
   // 只在 Windows 实际执行；Linux CLI 不公开也不解析这些开关。
   bool preserve_creation_time{false};
   bool preserve_modification_time{false};
@@ -171,15 +404,201 @@ struct AppConfig {
   std::filesystem::path studio_queue_manifest{};
   // ponytail: empty = auto chain; kept for worker/CLI compatibility, not a Studio page action.
   std::wstring studio_large_action{};
-  // auto large-image path preference: zenrav1e (default) or grid first.
-  std::wstring large_image_priority{L"zenrav1e"};
-  // session-only unlock of 20 GiB input/runtime caps; never persist.
+  // Legacy CLI input-only opt-out. Studio derives it from unlock_memory_limit.
   bool unlock_max_input_file_bytes{false};
+  // Internal operation/worker snapshots; never persisted in JSONC or presets.
+  std::optional<encoding_defaults::MemoryPolicy> runtime_memory_policy{};
+  std::optional<std::uint64_t> studio_input_limit_bytes{};
+  // Runtime callback only; never serialized into presets or update manifests.
+  std::function<void(std::size_t, std::size_t, std::size_t)> frame_progress{};
 };
+
+awj::compat::expected<encoding_defaults::MemoryPolicy, std::string>
+operation_memory_policy(const AppConfig& cfg) {
+  const bool input_unlocked = cfg.unlock_memory_limit || cfg.unlock_max_input_file_bytes;
+  if (cfg.runtime_memory_policy && cfg.runtime_memory_policy->valid() &&
+      cfg.runtime_memory_policy->unrestricted_memory == cfg.unlock_memory_limit &&
+      cfg.runtime_memory_policy->unrestricted_input == input_unlocked)
+    return *cfg.runtime_memory_policy;
+  if (!input_unlocked && cfg.studio_input_limit_bytes) {
+    if (!*cfg.studio_input_limit_bytes)
+      return awj::compat::unexpected{awj::message("Studio 输入保护快照不能为零。", "Studio input limit cannot be zero.")};
+    return encoding_defaults::MemoryPolicy{*cfg.studio_input_limit_bytes, false, false};
+  }
+  const auto policy = encoding_defaults::system_memory_policy(
+      cfg.unlock_memory_limit, cfg.unlock_max_input_file_bytes);
+  if (!policy) return awj::compat::unexpected{std::string{encoding_defaults::memory_policy_unavailable_message}};
+  return *policy;
+}
+
+awj::compat::expected<void, std::string> freeze_operation_memory_policy(AppConfig& cfg) {
+  auto policy = operation_memory_policy(cfg);
+  if (!policy) return awj::compat::unexpected{policy.error()};
+  cfg.runtime_memory_policy = *policy;
+  return {};
+}
+
+awj::compat::expected<void, std::string> validate_image_size_limit(const ImageSizeLimit& limit) {
+  if (!manual_image_size_mode(limit.mode)) return {};
+  for (const auto value : {limit.max_width, limit.max_height, limit.max_long_edge, limit.max_short_edge}) {
+    if (value && (*value < 1 || *value > 1000000))
+      return awj::compat::unexpected{awj::message("尺寸必须为 1～1000000 的整数。", "Dimensions must be integers from 1 to 1000000.")};
+  }
+  if (limit.scale_percent && (!std::isfinite(*limit.scale_percent) || *limit.scale_percent <= 0))
+    return awj::compat::unexpected{awj::message("scale-percent 必须为正有限数，可以超过 100%。", "Scale must be a positive finite percentage. Values above 100 are allowed.")};
+  if (limit.mode == ImageSizeLimitMode::fixed) {
+    const bool has_dimensions = limit.max_width || limit.max_height || limit.max_long_edge || limit.max_short_edge;
+    if (limit.scale_percent && has_dimensions) return awj::compat::unexpected{awj::message("固定模式的尺寸与缩放比例不能同时填写。", "Fixed dimensions and a scale percentage cannot be combined.")};
+    if (!has_dimensions && !limit.scale_percent)
+      return awj::compat::unexpected{awj::message("固定模式至少需要填写一个尺寸或缩放比例。", "Fixed mode requires a dimension or a percentage.")};
+    if (limit.max_long_edge && limit.max_short_edge && *limit.max_long_edge < *limit.max_short_edge)
+      return awj::compat::unexpected{awj::message("固定长边不能小于固定短边。", "The long edge cannot be shorter than the short edge.")};
+    if (limit.max_width && limit.max_height &&
+        ((limit.max_long_edge && std::max(*limit.max_width, *limit.max_height) != *limit.max_long_edge) ||
+         (limit.max_short_edge && std::min(*limit.max_width, *limit.max_height) != *limit.max_short_edge)))
+      return awj::compat::unexpected{awj::message("固定宽高与固定长边／短边互相矛盾。", "Width and height conflict with the edge lengths.")};
+  }
+  return {};
+}
+
+awj::compat::expected<ImageGeometryPlan, std::string> plan_image_geometry(
+    std::size_t width, std::size_t height, const AppConfig& cfg) {
+  if (!width || !height || width > UINT32_MAX || height > UINT32_MAX)
+    return awj::compat::unexpected{awj::message("源图片显示尺寸无效。", "Invalid source dimensions.")};
+  const auto& limit = cfg.image_size_limit;
+  if (auto valid = validate_image_size_limit(limit); !valid) return awj::compat::unexpected{valid.error()};
+  ImageGeometryPlan plan{.source_width = width, .source_height = height,
+      .content_width = width, .content_height = height, .canvas_width = width, .canvas_height = height};
+  const auto dimension = [](long double value, int rounding) -> awj::compat::expected<std::size_t, std::string> {
+    if (!std::isfinite(value) || value > UINT32_MAX)
+      return awj::compat::unexpected{awj::message("目标尺寸超过格式与整数范围。", "Target dimensions exceed the format or integer limits.")};
+    const auto nearest = std::round(value);
+    if (std::abs(value - nearest) <= std::numeric_limits<long double>::epsilon() * std::max(1.0L, value) * 8)
+      value = nearest;
+    value = rounding > 0 ? std::ceil(value) : rounding < 0 ? std::floor(value) : std::round(value);
+    return static_cast<std::size_t>(std::max(1.0L, value));
+  };
+  if (limit.mode == ImageSizeLimitMode::fixed && !limit.scale_percent) {
+    double best_coverage = -1;
+    bool best_source_direction = false;
+    for (const bool wide : {true, false}) {
+      std::optional<std::size_t> cw, ch;
+      bool consistent = true;
+      const auto bind = [&](std::optional<std::size_t>& axis, std::optional<int> value) {
+        if (!value) return;
+        if (axis && *axis != static_cast<std::size_t>(*value)) consistent = false;
+        axis = static_cast<std::size_t>(*value);
+      };
+      bind(cw, limit.max_width); bind(ch, limit.max_height);
+      bind(wide ? cw : ch, limit.max_long_edge);
+      bind(wide ? ch : cw, limit.max_short_edge);
+      if (!consistent) continue;
+      if (!cw) {
+        auto value = dimension(static_cast<long double>(*ch) * width / height, 0);
+        if (!value) continue;
+        cw = wide ? std::max(*ch, *value) : std::min(*ch, *value);
+      }
+      if (!ch) {
+        auto value = dimension(static_cast<long double>(*cw) * height / width, 0);
+        if (!value) continue;
+        ch = wide ? std::min(*cw, *value) : std::max(*cw, *value);
+      }
+      if ((wide && *cw < *ch) || (!wide && *ch < *cw)) continue;
+      const auto scale = std::min(static_cast<long double>(*cw) / width, static_cast<long double>(*ch) / height);
+      auto iw = dimension(width * scale, 0), ih = dimension(height * scale, 0);
+      if (!iw || !ih) continue;
+      *iw = std::min(*iw, *cw); *ih = std::min(*ih, *ch);
+      const auto coverage = static_cast<double>(*iw) * static_cast<double>(*ih) /
+          (static_cast<double>(*cw) * static_cast<double>(*ch));
+      const bool source_direction = wide == (width >= height);
+      if (coverage < best_coverage || (coverage == best_coverage && !source_direction && best_source_direction)) continue;
+      best_coverage = coverage; best_source_direction = source_direction;
+      plan.content_width = *iw; plan.content_height = *ih;
+      plan.canvas_width = *cw; plan.canvas_height = *ch;
+    }
+    if (best_coverage < 0) return awj::compat::unexpected{awj::message("固定宽、高、长边、短边无法同时满足，请检查冲突尺寸。", "Conflicting fixed dimensions and edge lengths.")};
+    plan.offset_x = (plan.canvas_width - plan.content_width) / 2;
+    plan.offset_y = (plan.canvas_height - plan.content_height) / 2;
+    return plan;
+  }
+  std::optional<long double> scale;
+  const bool maximum = limit.mode == ImageSizeLimitMode::upscale;
+  const auto candidate = [&](long double value) {
+    scale = !scale ? value : maximum ? std::max(*scale, value) : std::min(*scale, value);
+  };
+  if (limit.mode == ImageSizeLimitMode::automatic) {
+    candidate(1);
+    if (cfg.output_format == OutputFormat::webp) candidate(16383.0L / std::max(width, height));
+    if (cfg.output_format == OutputFormat::jpg) candidate(65535.0L / std::max(width, height));
+  } else if (limit.mode != ImageSizeLimitMode::none) {
+    if (limit.mode == ImageSizeLimitMode::manual) candidate(1);
+    if (limit.scale_percent) candidate(static_cast<long double>(*limit.scale_percent) / 100);
+    if (limit.max_width) candidate(static_cast<long double>(*limit.max_width) / width);
+    if (limit.max_height) candidate(static_cast<long double>(*limit.max_height) / height);
+    if (limit.max_long_edge) candidate(static_cast<long double>(*limit.max_long_edge) / std::max(width, height));
+    if (limit.max_short_edge) candidate(static_cast<long double>(*limit.max_short_edge) / std::min(width, height));
+  }
+  const int rounding = limit.mode == ImageSizeLimitMode::fixed ? 0 : maximum ? 1 : -1;
+  auto w = dimension(width * scale.value_or(1), rounding);
+  auto h = dimension(height * scale.value_or(1), rounding);
+  if (!w || !h) return awj::compat::unexpected{!w ? w.error() : h.error()};
+  plan.content_width = plan.canvas_width = *w;
+  plan.content_height = plan.canvas_height = *h;
+  return plan;
+}
+
+std::optional<std::pair<std::size_t, std::size_t>> limited_dimensions(
+    std::size_t width, std::size_t height, const AppConfig& cfg) {
+  const auto plan = plan_image_geometry(width, height, cfg);
+  if (!plan || !plan->changes()) return std::nullopt;
+  return std::pair{plan->canvas_width, plan->canvas_height};
+}
 
 AppConfig default_app_config() { return AppConfig{}; }
 
-std::expected<std::filesystem::path, std::string> normalize_path_argument(
+#ifndef _WIN32
+// Keep invalid POSIX argument bytes distinct from real Unicode text. Surrogate
+// escapes are internal only; native paths are restored before filesystem use.
+std::wstring argument_text_from_native(std::string_view value) {
+  try {
+    const auto unicode = std::filesystem::path{value}.u32string();
+    if (awj::compat::ranges::none_of(unicode, [](char32_t ch) {
+          return ch >= 0xd800 && ch <= 0xdfff;
+        })) return {unicode.begin(), unicode.end()};
+  } catch (const std::runtime_error&) {
+  }
+  std::wstring text;
+  text.reserve(value.size());
+  for (const unsigned char byte : value)
+    text.push_back(byte < 0x80 ? byte : 0xdc00 + byte);
+  return text;
+}
+#endif
+
+std::filesystem::path path_from_argument_text(std::wstring_view value) {
+#ifdef _WIN32
+  return std::filesystem::path{value};
+#else
+  std::string native;
+  std::u32string unicode;
+  const auto flush = [&] {
+    native += std::filesystem::path{unicode}.native();
+    unicode.clear();
+  };
+  for (const auto ch : value) {
+    if (ch >= 0xdc80 && ch <= 0xdcff) {
+      flush();
+      native.push_back(static_cast<char>(ch - 0xdc00));
+    } else {
+      unicode.push_back(static_cast<char32_t>(ch));
+    }
+  }
+  flush();
+  return std::filesystem::path{native};
+#endif
+}
+
+awj::compat::expected<std::filesystem::path, std::string> normalize_path_argument(
     std::wstring_view value, std::string_view label) {
   const auto is_space = [](wchar_t ch) {
     return std::iswspace(static_cast<wint_t>(ch)) != 0;
@@ -191,27 +610,30 @@ std::expected<std::filesystem::path, std::string> normalize_path_argument(
     value.remove_suffix(1);
   }
   if (value.empty()) {
-    return std::unexpected{std::format("{}不能为空。", label)};
+    return awj::compat::unexpected{awj::message_format("{}不能为空。",
+        "{} cannot be empty.", label)};
   }
   const bool starts_quote = value.front() == L'\"';
   const bool ends_quote = value.back() == L'\"';
   if (starts_quote != ends_quote) {
-    return std::unexpected{std::format(
-        "{}的双引号必须成对并包住整个路径，例如 \"D:\\\\example.jxr\"。",
+    return awj::compat::unexpected{awj::message_format("{}的双引号必须成对并包住整个路径，例如 \"D:\\\\example.jxr\"。",
+        "Quote the entire {} with paired double quotes.",
         label)};
   }
   if (starts_quote) {
     value.remove_prefix(1);
     value.remove_suffix(1);
     if (value.empty()) {
-      return std::unexpected{std::format("{}不能为空。", label)};
+      return awj::compat::unexpected{awj::message_format("{}不能为空。",
+        "{} cannot be empty.", label)};
     }
   }
   if (value.find(L'\"') != std::wstring_view::npos) {
-    return std::unexpected{
-        std::format("{}中的双引号只能成对包住整个路径。", label)};
+    return awj::compat::unexpected{
+        awj::message_format("{}中的双引号只能成对包住整个路径。",
+        "Only paired quotes around the entire {} are allowed.", label)};
   }
-  return std::filesystem::path{value};
+  return path_from_argument_text(value);
 }
 
 void apply_format_defaults(AppConfig& cfg, OutputFormat format) noexcept {
@@ -229,6 +651,16 @@ struct ParseResult {
   std::optional<std::filesystem::path> preset_file{};
   std::vector<std::filesystem::path> shell_inputs{};
   std::vector<std::string> warnings{};
+  // 分层解析保留 auto 线程意图，较高层修改 affinity 后仍按最终 CPU 集合计算。
+  bool automatic_threads{};
+  bool input_was_set{};
+};
+
+struct ArgumentParsePolicy {
+  bool finalize{true};
+  bool conversion_only{};
+  bool override_inherited{};
+  std::optional<bool> automatic_threads{};
 };
 
 namespace config_detail {
@@ -237,7 +669,7 @@ constexpr std::size_t max_output_template_length = 512;
 
 std::wstring lower_copy(std::wstring_view text) {
   std::wstring out{text};
-  std::ranges::transform(out, out.begin(),
+  awj::compat::ranges::transform(out, out.begin(),
                          [](wchar_t ch) { return std::towlower(ch); });
   return out;
 }
@@ -253,20 +685,21 @@ std::string narrow_ascii(std::wstring_view text) {
 
 std::string narrow_ascii_for_diagnostics(std::wstring_view text) {
   try {
-    return narrow_ascii(text);
+    const auto bytes = path_from_argument_text(text).u8string();
+    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   } catch (const std::bad_alloc&) {
     return "?";
-  } catch (const std::length_error&) {
+  } catch (const std::exception&) {
     return "?";
   }
 }
 
-std::wstring shell_input_key(const std::filesystem::path& path) {
+std::filesystem::path::string_type shell_input_key(const std::filesystem::path& path) {
   std::error_code ec;
   const auto absolute = std::filesystem::absolute(path, ec);
-  auto key = (ec ? path : absolute).lexically_normal().wstring();
+  auto key = (ec ? path : absolute).lexically_normal().native();
 #ifdef _WIN32
-  std::ranges::transform(key, key.begin(),
+  awj::compat::ranges::transform(key, key.begin(),
                          [](wchar_t ch) { return std::towlower(ch); });
 #endif
   return key;
@@ -293,54 +726,69 @@ std::optional<Number> scan_number(std::wstring_view text) {
   return scanned->value();
 }
 
-std::expected<int, std::string> parse_quality(std::wstring_view text) {
-  // 同时接受 90、q90 和 0.9；内部统一归一化到 native 编码质量 1..100。
-  auto quality_text = lower_copy(text);
-  if (!quality_text.empty() && quality_text.front() == L'q') {
-    quality_text.erase(quality_text.begin());
+awj::compat::expected<int, std::string> parse_quality(std::wstring_view text) {
+  int quality = 0;
+  for (const wchar_t digit : text) {
+    if (digit < L'0' || digit > L'9') return awj::compat::unexpected{awj::message("质量必须是正整数。", "Quality must be a positive integer.")};
+    quality = std::min(100, quality * 10 + static_cast<int>(digit - L'0'));
   }
-  const auto value = scan_number<double>(quality_text);
-  if (!value) {
-    return std::unexpected{"质量参数必须是数字，例如 90 或 q90。"};
-  }
-
-  if (!std::isfinite(*value)) {
-    return std::unexpected{"质量参数必须是有限数字。"};
-  }
-
-  const double normalized =
-      (*value > 0.0 && *value <= 1.0) ? (*value * 100.0) : *value;
-  if (normalized < 0.5 || normalized >= 100.5) {
-    return std::unexpected{"质量范围必须在 1 到 100 之间。"};
-  }
-  const int quality = static_cast<int>(std::lround(normalized));
+  if (!quality) return awj::compat::unexpected{awj::message("质量必须是正整数。", "Quality must be a positive integer.")};
   return quality;
 }
 
-std::expected<int, std::string> parse_int_range(std::wstring_view text,
+awj::compat::expected<int, std::string> parse_int_range(std::wstring_view text,
                                                 int min_value, int max_value,
                                                 std::string_view name) {
   const auto value = scan_number<int>(text);
   if (!value) {
-    return std::unexpected{std::format("{} 必须是整数。", name)};
+    return awj::compat::unexpected{awj::message_format("{} 必须是整数。",
+        "{} must be an integer.", name)};
   }
   if (*value < min_value || *value > max_value) {
-    return std::unexpected{std::format("{} 范围必须在 {} 到 {} 之间。", name,
+    return awj::compat::unexpected{awj::message_format("{} 范围必须在 {} 到 {} 之间。",
+        "{} must be between {} and {}.", name,
                                        min_value, max_value)};
   }
   return *value;
 }
 
-std::expected<int, std::string> parse_auto_jobs(std::wstring_view text) {
+awj::compat::expected<int, std::string> parse_auto_jobs(std::wstring_view text) {
   // CLI 和 UI 都允许“自动/auto/jthread”，避免用户必须手算预留线程数。
   const auto lower = lower_copy(text);
   if (lower == L"auto" || lower == L"jthread" || lower == L"自动") {
     return default_max_jobs();
   }
-  return parse_int_range(text, 1, 128, "并发数量");
+  return parse_int_range(text, 1, 128, awj::message("并发数量", "Thread count"));
 }
 
-std::expected<std::uint64_t, std::string> parse_memory_limit(
+awj::compat::expected<std::vector<unsigned>, std::string> parse_cpu_affinity(std::wstring_view text) {
+  std::vector<unsigned> cpus;
+  const auto parse_id = [](std::wstring_view value) -> awj::compat::expected<int, std::string> {
+    if (value.empty() || !awj::compat::ranges::all_of(value, [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; }))
+      return awj::compat::unexpected{awj::message("cpu-affinity 使用从 0 开始的 CPU 编号，例如 0-3,6。", "Use zero-based CPU numbers, e.g. 0-3,6.")};
+    return parse_int_range(value, 0, static_cast<int>(cpu_affinity_capacity() - 1), awj::message("CPU 编号", "CPU number"));
+  };
+  do {
+    const auto comma = text.find(L',');
+    const auto item = text.substr(0, comma);
+    const auto dash = item.find(L'-');
+    const auto first = parse_id(item.substr(0, dash));
+    const auto last = dash == std::wstring_view::npos ? first : parse_id(item.substr(dash + 1));
+    if (!first) return awj::compat::unexpected{first.error()};
+    if (!last) return awj::compat::unexpected{last.error()};
+    if (*last < *first) return awj::compat::unexpected{awj::message("cpu-affinity 范围必须从小到大。", "CPU ranges must be in ascending order.")};
+    for (auto cpu = *first; cpu <= *last; ++cpu) {
+      if (awj::compat::ranges::find(cpus, static_cast<unsigned>(cpu)) != cpus.end())
+        return awj::compat::unexpected{awj::message("cpu-affinity 不允许重复 CPU 编号。", "Duplicate CPU number in --cpu-affinity.")};
+      cpus.push_back(static_cast<unsigned>(cpu));
+    }
+    if (comma == std::wstring_view::npos) break;
+    text.remove_prefix(comma + 1);
+  } while (true);
+  return cpus;
+}
+
+awj::compat::expected<std::uint64_t, std::string> parse_memory_limit(
     std::wstring_view text) {
   const auto lower = lower_copy(text);
   if (lower == L"auto" || lower == L"自动") {
@@ -365,105 +813,83 @@ std::expected<std::uint64_t, std::string> parse_memory_limit(
       consume_suffix(L"b", 1ull);
   const auto value = scan_number<double>(number_part);
   if (!value || !std::isfinite(*value) || *value < 0.0) {
-    return std::unexpected{
-        "memory-limit 必须是 auto 或非负数字，可带 KiB/MiB/GiB 后缀。"};
+    return awj::compat::unexpected{
+        awj::message("--memory 必须是 auto 或非负数字，可带 KiB/MiB/GiB 后缀。", "Memory must be auto or a non-negative size with an optional KiB, MiB or GiB suffix.")};
   }
   const double scaled = *value * static_cast<double>(multiplier);
   constexpr double uint64_limit =
       static_cast<double>(std::numeric_limits<std::uint64_t>::max());
   if (!std::isfinite(scaled) || scaled >= uint64_limit) {
-    return std::unexpected{"memory-limit 超过运行时可表示范围。"};
+    return awj::compat::unexpected{awj::message("--memory 超过运行时可表示范围。", "Memory exceeds the supported range.")};
   }
   if (scaled > 0.0 && scaled < 1.0) {
-    return std::unexpected{
-        "memory-limit 不能小于 1 字节；使用 auto 可由程序自动估算。"};
+    return awj::compat::unexpected{
+        awj::message("--memory 不能小于 1 字节；使用 auto 可由程序自动估算。", "Memory must be at least one byte.")};
   }
   return static_cast<std::uint64_t>(scaled);
 }
 
-std::expected<double, std::string> parse_double_range(std::wstring_view text,
+awj::compat::expected<double, std::string> parse_double_range(std::wstring_view text,
                                                       double min_value,
                                                       double max_value,
                                                       std::string_view name) {
   const auto value = scan_number<double>(text);
   if (!value) {
-    return std::unexpected{std::format("{} 必须是数字。", name)};
+    return awj::compat::unexpected{awj::message_format("{} 必须是数字。",
+        "{} must be numeric.", name)};
   }
   if (!std::isfinite(*value)) {
-    return std::unexpected{std::format("{} 必须是有限数字。", name)};
+    return awj::compat::unexpected{awj::message_format("{} 必须是有限数字。",
+        "{} must be finite.", name)};
   }
   if (*value < min_value || *value > max_value) {
-    return std::unexpected{std::format("{} 范围必须在 {:.3f} 到 {:.3f} 之间。",
+    return awj::compat::unexpected{awj::message_format("{} 范围必须在 {:.3f} 到 {:.3f} 之间。",
+        "{} must be between {:.3f} and {:.3f}.",
                                        name, min_value, max_value)};
   }
   return *value;
 }
 
-std::expected<void, std::string> validate_native_option(std::wstring_view value,
+awj::compat::expected<void, std::string> validate_native_option(std::wstring_view value,
                                                         std::string_view name) {
   constexpr std::size_t max_option_length = 512;
   if (value.empty()) {
-    return std::unexpected{std::format("{} 不能为空。", name)};
+    return awj::compat::unexpected{awj::message_format("{} 不能为空。",
+        "{} cannot be empty.", name)};
   }
   if (value.size() > max_option_length) {
-    return std::unexpected{std::format("{} 长度不能超过 512 个字符。", name)};
+    return awj::compat::unexpected{awj::message_format("{} 长度不能超过 512 个字符。",
+        "{} cannot exceed 512 characters.", name)};
   }
   const auto pos = value.find(L'=');
   const auto key =
       pos == std::wstring_view::npos ? value : value.substr(0, pos);
   if (key.empty()) {
-    return std::unexpected{std::format("{} 的 key 不能为空。", name)};
+    return awj::compat::unexpected{awj::message_format("{} 的 key 不能为空。",
+        "{} requires a non-empty key.", name)};
   }
   for (const wchar_t ch : value) {
     if (ch < 0x20 || ch == 0x7f) {
-      return std::unexpected{std::format("{} 不能包含控制字符。", name)};
+      return awj::compat::unexpected{awj::message_format("{} 不能包含控制字符。",
+        "{} cannot contain control characters.", name)};
     }
   }
   return {};
 }
 
-std::expected<void, std::string> validate_native_option(
+awj::compat::expected<void, std::string> validate_native_option(
     std::wstring_view value) {
   return validate_native_option(value, "--option");
 }
 
-std::expected<void, std::string> validate_native_key_value_option(
+awj::compat::expected<void, std::string> validate_native_key_value_option(
     std::wstring_view value, std::string_view name) {
   if (auto valid = validate_native_option(value, name); !valid) {
-    return std::unexpected{valid.error()};
+    return awj::compat::unexpected{valid.error()};
   }
   if (value.find(L'=') == std::wstring_view::npos) {
-    return std::unexpected{std::format("{} 必须为 key=value。", name)};
-  }
-  return {};
-}
-
-std::expected<void, std::string> validate_svtav1hdr_text(
-    std::wstring_view value, std::string_view name) {
-  constexpr std::size_t max_value_length = 512;
-  if (value.empty()) {
-    return std::unexpected{std::format("{} 不能为空。", name)};
-  }
-  if (value.size() > max_value_length) {
-    return std::unexpected{std::format("{} 长度不能超过 512 个字符。", name)};
-  }
-  for (const wchar_t ch : value) {
-    if (ch < 0x20 || ch == 0x7f) {
-      return std::unexpected{std::format("{} 不能包含控制字符。", name)};
-    }
-  }
-  return {};
-}
-
-std::expected<void, std::string> validate_svtav1hdr_ascii_text(
-    std::wstring_view value, std::string_view name) {
-  if (auto valid = validate_svtav1hdr_text(value, name); !valid) {
-    return std::unexpected{valid.error()};
-  }
-  for (const wchar_t ch : value) {
-    if (ch > 0x7f) {
-      return std::unexpected{std::format("{} 只能包含 ASCII 字符。", name)};
-    }
+    return awj::compat::unexpected{awj::message_format("{} 必须为 key=value。",
+        "{} must be key=value.", name)};
   }
   return {};
 }
@@ -485,8 +911,8 @@ std::optional<OutputFormat> parse_output_format(std::wstring_view value) {
   if (lower == L"jxl") {
     return OutputFormat::jxl;
   }
-  if (lower == L"jpgli" || lower == L"jpegli") {
-    return OutputFormat::jpgli;
+  if (lower == L"jpg") {
+    return OutputFormat::jpg;
   }
   return std::nullopt;
 }
@@ -524,6 +950,7 @@ std::optional<ChromaMode> parse_chroma(std::wstring_view value) {
   if (lower == L"422" || lower == L"4:2:2") {
     return ChromaMode::yuv422;
   }
+  if (lower == L"400" || lower == L"4:0:0") return ChromaMode::yuv400;
   if (lower == L"420" || lower == L"4:2:0") {
     return ChromaMode::yuv420;
   }
@@ -538,35 +965,32 @@ std::string chroma_name(ChromaMode mode) {
       return "422";
     case ChromaMode::yuv420:
       return "420";
+    case ChromaMode::yuv400:
+      return "400";
     case ChromaMode::auto_keep:
     default:
       return "auto";
   }
 }
 
-std::optional<AvifColorRepresentation> parse_avif_color_representation(
+std::optional<ColorRepresentation> parse_color_representation(
     std::wstring_view value) {
   const auto lower = lower_copy(value);
-  if (lower == L"yuv" || lower == L"ycbcr" || lower == L"默认") {
-    return AvifColorRepresentation::yuv;
-  }
-  if (lower == L"source" || lower == L"follow-source" || lower == L"跟随源") {
-    return AvifColorRepresentation::source;
-  }
-  if (lower == L"rgb" || lower == L"rgba" || lower == L"gbr" ||
-      lower == L"identity") {
-    return AvifColorRepresentation::rgb_identity;
-  }
+  if (lower == L"yuv") return ColorRepresentation::yuv;
+  if (lower == L"xyb") return ColorRepresentation::xyb;
+  if (lower == L"source") return ColorRepresentation::source;
+  if (lower == L"rgb") return ColorRepresentation::rgb_identity;
   return std::nullopt;
 }
 
-std::string avif_color_representation_name(AvifColorRepresentation value) {
+std::string color_representation_name(ColorRepresentation value) {
   switch (value) {
-    case AvifColorRepresentation::source:
+    case ColorRepresentation::xyb: return "xyb";
+    case ColorRepresentation::source:
       return "source";
-    case AvifColorRepresentation::rgb_identity:
+    case ColorRepresentation::rgb_identity:
       return "rgb";
-    case AvifColorRepresentation::yuv:
+    case ColorRepresentation::yuv:
     default:
       return "yuv";
   }
@@ -577,15 +1001,11 @@ std::optional<AvifEncoderMode> parse_avif_encoder(std::wstring_view value) {
   if (lower == L"auto" || lower == L"automatic" || lower == L"自动") {
     return AvifEncoderMode::automatic;
   }
-  if (lower == L"svt" || lower == L"svt-av1" || lower == L"svt-av1-hdr") {
-    return AvifEncoderMode::svt;
-  }
+
   if (lower == L"aom" || lower == L"libaom") {
     return AvifEncoderMode::aom;
   }
-  if (lower == L"zenrav1e") {
-    return AvifEncoderMode::zenrav1e;
-  }
+
   return std::nullopt;
 }
 
@@ -625,32 +1045,21 @@ std::optional<ImageSizeLimitMode> parse_image_size_limit_mode(std::wstring_view 
   if (lower == L"none" || lower == L"unlimited" || lower == L"off" || lower == L"无限制") {
     return ImageSizeLimitMode::none;
   }
-  if (lower == L"manual" || lower == L"custom" || lower == L"手动") {
-    return ImageSizeLimitMode::manual;
-  }
+  if (lower == L"manual" || lower == L"custom" || lower == L"手动") return ImageSizeLimitMode::manual;
+  if (lower == L"upscale") return ImageSizeLimitMode::upscale;
+  if (lower == L"downscale") return ImageSizeLimitMode::downscale;
+  if (lower == L"fixed") return ImageSizeLimitMode::fixed;
   return std::nullopt;
 }
 
 std::string avif_encoder_name(AvifEncoderMode mode) {
   switch (mode) {
-    case AvifEncoderMode::svt:
-      return "svt-av1-hdr";
     case AvifEncoderMode::aom:
       return "aom";
-    case AvifEncoderMode::zenrav1e:
-      return "zenrav1e";
     case AvifEncoderMode::automatic:
     default:
       return "auto";
   }
-}
-
-bool avif_encoder_is_experimental(AvifEncoderMode mode) noexcept {
-  return mode == AvifEncoderMode::zenrav1e;
-}
-
-bool avif_encoder_is_svt_compatible_chroma(ChromaMode mode) noexcept {
-  return mode == ChromaMode::auto_keep || mode == ChromaMode::yuv420;
 }
 
 bool avif_bit_depth_supported(int bit_depth) noexcept {
@@ -671,175 +1080,188 @@ std::string avif_encoder_mode_name(AvifEncoderMode mode) {
   return config_detail::avif_encoder_name(mode);
 }
 
-std::string avif_color_representation_name(
-    AvifColorRepresentation value) {
-  return config_detail::avif_color_representation_name(value);
+std::string color_representation_name(
+    ColorRepresentation value) {
+  return config_detail::color_representation_name(value);
 }
 
 std::string alpha_mode_policy_name(AlphaModePolicy policy) {
   return config_detail::alpha_policy_name(policy);
 }
 
-std::expected<void, std::string> validate_native_option(
+awj::compat::expected<void, std::string> validate_native_option(
     std::wstring_view value) {
   return config_detail::validate_native_option(value);
 }
 
-std::expected<int, std::string> parse_quality(std::wstring_view text) {
+awj::compat::expected<int, std::string> parse_quality(std::wstring_view text) {
   return config_detail::parse_quality(text);
 }
 
-std::expected<int, std::string> parse_auto_jobs(std::wstring_view text) {
+awj::compat::expected<int, std::string> parse_auto_jobs(std::wstring_view text) {
   return config_detail::parse_auto_jobs(text);
 }
 
-std::expected<std::uint64_t, std::string> parse_memory_limit(
+awj::compat::expected<std::uint64_t, std::string> parse_memory_limit(
     std::wstring_view text) {
   return config_detail::parse_memory_limit(text);
 }
 
-std::expected<void, std::string> validate_config(const AppConfig& cfg) {
+awj::compat::expected<double, std::string> parse_scale_percent(std::wstring_view text) {
+  return config_detail::parse_double_range(text, std::numeric_limits<double>::denorm_min(),
+      std::numeric_limits<double>::max(), "scale-percent");
+}
+
+awj::compat::expected<void, std::string> validate_config(const AppConfig& cfg) {
+  if (cfg.avif_animation_keyframe < 0 || static_cast<int>(cfg.avif_animation_tune) < 0 || static_cast<int>(cfg.avif_animation_tune) > 2)
+    return awj::compat::unexpected{awj::message("动画参数无效。", "Invalid animation settings.")};
+  if (auto valid = validate_image_size_limit(cfg.image_size_limit); !valid) return valid;
+  if (auto valid = validate_avif_layers(cfg.avif_layers, cfg.output_format == OutputFormat::avif,
+                                       cfg.quality, cfg.visual_quality); !valid) return valid;
   // 路径存在性在 scan_images 中校验；这里专注于格式自身不能违反的编码约束。
   if (cfg.output_template.size() > config_detail::max_output_template_length) {
-    return std::unexpected{
-        std::format("输出命名模板长度不能超过 {} 个字符。",
+    return awj::compat::unexpected{
+        awj::message_format("输出命名模板长度不能超过 {} 个字符。",
+        "Output template cannot exceed {} characters.",
                     config_detail::max_output_template_length)};
   }
+  if (cfg.color_representation != ColorRepresentation::automatic &&
+      (!supports_color_selection(cfg.output_format) ||
+       (cfg.color_representation != ColorRepresentation::source &&
+        cfg.color_representation != default_color(cfg.output_format) &&
+        cfg.color_representation != color_from_index(cfg.output_format, 2))))
+    return awj::compat::unexpected{awj::message("目标格式不支持指定的颜色表示。", "The specified color representation is unavailable for this format.")};
+  if (cfg.gain_map != GainMapMode::auto16 && !supports_color_selection(cfg.output_format))
+    return awj::compat::unexpected{awj::message("HDR 增益图仅适用于 AVIF、JPG 和 JXL。", "HDR gain maps are available for AVIF, JPG and JXL only.")};
   if (cfg.append_png_suffix && cfg.output_format != OutputFormat::avif) {
-    return std::unexpected{
-        "--append-png-suffix 仅可与 AVIF 输出一起使用。"};
+    return awj::compat::unexpected{
+        awj::message("--append-png-suffix 仅可与 AVIF 输出一起使用。", "--append-png-suffix requires AVIF output.")};
   }
   switch (cfg.output_format) {
     case OutputFormat::png:
+      if (cfg.visual_quality) {
+        return awj::compat::unexpected{awj::message("PNG 不支持视觉质量搜索；请使用 --quality。", "PNG does not support visual quality search. Use --quality.")};
+      }
       if (cfg.speed) {
-        return std::unexpected{"PNG 不支持 --speed；请移除该参数。"};
+        return awj::compat::unexpected{awj::message("PNG 不支持 --speed；请移除该参数。", "PNG does not support --speed.")};
       }
       if (cfg.bit_depth && *cfg.bit_depth != 8 && *cfg.bit_depth != 16) {
-        return std::unexpected{"PNG 输出仅支持 8-bit 或 16-bit RGBA；请把位深设为 8/16，或留空。"};
+        return awj::compat::unexpected{awj::message("PNG 输出仅支持 8-bit 或 16-bit RGBA；请把位深设为 8/16，或留空。", "PNG output supports 8 or 16 bits.")};
       }
-      if (cfg.chroma_mode != ChromaMode::auto_keep) {
-        return std::unexpected{"PNG 不支持手动选择 444/422/420；请将 chroma 设为 auto。"};
+      if (!supports_chroma_mode(cfg.output_format, cfg.chroma_mode)) {
+        return awj::compat::unexpected{awj::message("PNG 不支持手动选择 444/422/420；请将 chroma 设为 auto。", "PNG requires automatic chroma.")};
       }
       break;
     case OutputFormat::avif:
+      if (cfg.avif_encoder != AvifEncoderMode::automatic && cfg.avif_encoder != AvifEncoderMode::aom) {
+        return awj::compat::unexpected{awj::message("AVIF 编码器已移除或无效；请使用 auto/aom。", "Invalid AVIF encoder. Use auto or aom.")};
+      }
       if (cfg.bit_depth &&
           !config_detail::avif_bit_depth_supported(*cfg.bit_depth)) {
-        return std::unexpected{
-            "当前 native AVIF 输出仅支持 8、10、12-bit "
-            "位深；留空表示自动选择。"};
+        return awj::compat::unexpected{
+            awj::message("当前 native AVIF 输出仅支持 8、10、12-bit "
+            "位深；留空表示自动选择。", "AVIF supports 8, 10 and 12 bits.")};
       }
-      if (cfg.avif_color_representation ==
-          AvifColorRepresentation::rgb_identity) {
-        if (cfg.chroma_mode != ChromaMode::auto_keep &&
-            cfg.chroma_mode != ChromaMode::yuv444) {
-          return std::unexpected{
-              "RGB(A)/GBR(A) Identity AVIF 必须使用 4:4:4；请使用 --chroma auto/444。"};
+      if (cfg.color_representation ==
+          ColorRepresentation::rgb_identity) {
+        if (!supports_chroma_mode(cfg.output_format, cfg.chroma_mode,
+                                  cfg.color_representation)) {
+          return awj::compat::unexpected{
+              awj::message("RGB(A)/GBR(A) Identity AVIF 必须使用 4:4:4；请使用 --chroma auto/444。", "RGB AVIF requires --chroma auto or 444.")};
         }
-        if (cfg.avif_encoder == AvifEncoderMode::svt ||
-            cfg.avif_encoder == AvifEncoderMode::zenrav1e) {
-          return std::unexpected{
-              "RGB(A)/GBR(A) Identity AVIF 仅支持 AOM；请使用 --avif-encoder auto/aom。"};
-        }
+
         if (cfg.matrix_coefficients && *cfg.matrix_coefficients != 0) {
-          return std::unexpected{
-              "RGB(A)/GBR(A) Identity 与非 Identity matrix-coefficients 冲突。"};
+          return awj::compat::unexpected{
+              awj::message("RGB(A)/GBR(A) Identity 与非 Identity matrix-coefficients 冲突。", "RGB conflicts with nonzero matrix coefficients.")};
         }
-      } else if (cfg.avif_color_representation ==
-                     AvifColorRepresentation::yuv &&
+      } else if (cfg.color_representation != ColorRepresentation::source &&
                  cfg.matrix_coefficients && *cfg.matrix_coefficients == 0) {
-        return std::unexpected{
-            "YUV 颜色表示不能使用 Identity matrix-coefficients；请选择 RGB(A)/GBR(A) 或移除该参数。"};
+        return awj::compat::unexpected{
+            awj::message("YUV 颜色表示不能使用 Identity matrix-coefficients；请选择 RGB(A)/GBR(A) 或移除该参数。", "YUV cannot use the identity matrix.")};
       }
-      if (cfg.avif_encoder == AvifEncoderMode::svt) {
-        if ((cfg.visual_quality ? *cfg.visual_quality >= 100 : cfg.quality >= 100) ||
-            cfg.svtav1hdr_crf.value_or(1) == 0) {
-          return std::unexpected{"svt-av1-hdr 不支持 AVIF 无损/q100；请改用 --avif-encoder auto/aom。"};
-        }
-        if (cfg.alpha_policy == AlphaModePolicy::force) {
-          return std::unexpected{"svt-av1-hdr 不支持保留 alpha；请改用 --alpha auto/off 或 --avif-encoder auto/aom。"};
-        }
-        if (cfg.chroma_mode == ChromaMode::yuv444 ||
-            cfg.chroma_mode == ChromaMode::yuv422) {
-          return std::unexpected{"svt-av1-hdr 只支持 420 chroma；请使用 --chroma auto/420 或改用 AOM。"};
-        }
-        if (cfg.bit_depth && *cfg.bit_depth > 10) {
-          return std::unexpected{"svt-av1-hdr 只支持 8/10-bit；请降低 bit-depth 或改用 AOM。"};
-        }
-      }
+
       break;
     case OutputFormat::webp:
       if (cfg.bit_depth && *cfg.bit_depth != 8) {
-        return std::unexpected{
-            "WebP bitstream 只支持 8-bit；请把位深设为 8，或留空保持原片。"};
+        return awj::compat::unexpected{
+            awj::message("WebP bitstream 只支持 8-bit；请把位深设为 8，或留空保持原片。", "WebP supports 8 bits only.")};
       }
-      if (cfg.chroma_mode != ChromaMode::auto_keep) {
-        return std::unexpected{
-            "WebP 不支持手动选择 444/422/420；有损 WebP 为 8-bit 4:2:0，"
-            "无损 WebP 为 8-bit ARGB。"};
+      if (!supports_chroma_mode(cfg.output_format, cfg.chroma_mode)) {
+        return awj::compat::unexpected{
+            awj::message("WebP 不支持手动选择 444/422/420；有损 WebP 为 8-bit 4:2:0，"
+            "无损 WebP 为 8-bit ARGB。", "WebP requires automatic chroma.")};
       }
       break;
     case OutputFormat::jxl:
-      if (cfg.chroma_mode != ChromaMode::auto_keep) {
-        return std::unexpected{
-            "JXL 不支持手动选择 444/422/420；请将 chroma 设为 auto。"};
+      if (cfg.bit_depth && *cfg.bit_depth != 8 && *cfg.bit_depth != 10 && *cfg.bit_depth != 12 && *cfg.bit_depth != 14 && *cfg.bit_depth != 16)
+        return awj::compat::unexpected{awj::message("JXL 输出仅支持 8/10/12/14/16-bit；请使用支持的位深或留空按源选择 10/12/16-bit。", "JXL supports 8, 10, 12, 14 and 16 bits.")};
+      if (!supports_chroma_mode(cfg.output_format, cfg.chroma_mode)) {
+        return awj::compat::unexpected{
+            awj::message("JXL 不支持手动选择 444/422/420；请将 chroma 设为 auto。", "JXL requires automatic chroma.")};
       }
       break;
-    case OutputFormat::jpgli:
+    case OutputFormat::jpg:
+      if (!supports_chroma_mode(cfg.output_format, cfg.chroma_mode))
+        return awj::compat::unexpected{awj::message("400 强制灰度仅支持 AVIF；JPG 支持 auto/444/422/420。", "400 is limited to AVIF. JPG accepts auto, 444, 422 or 420.")};
       if (cfg.speed) {
-        return std::unexpected{"JPGLI 不支持 --speed；请移除该参数。"};
+        return awj::compat::unexpected{awj::message("JPG 不支持 --speed；请移除该参数。", "JPG does not support --speed.")};
       }
       if (cfg.bit_depth && *cfg.bit_depth != 8) {
-        return std::unexpected{
-            "JPGLI 输出 JPEG 兼容 bitstream，当前仅支持 8-bit 输入写入；请把位深设为 8，或留空。"};
+        return awj::compat::unexpected{
+            awj::message("JPG 底图使用 8-bit；HDR 通过 Gain Map 保存。请把输出位深设为 8，或留空。", "JPG uses an 8-bit base. Omit --depth or use 8.")};
       }
       if (!config_detail::jpegli_progressive_level_supported(
               cfg.jpegli_progressive_level)) {
-        return std::unexpected{
-            "JPGLI progressive level 只支持 0、1、2；0 表示顺序 JPEG。"};
+        return awj::compat::unexpected{
+            awj::message("JPG progressive level 只支持 0、1、2；0 表示顺序 JPEG。", "JPG progressive level must be 0, 1 or 2.")};
       }
       if (cfg.jpegli_progressive_level > 0 && !cfg.jpegli_optimize_huffman) {
-        return std::unexpected{
-            "JPGLI 渐进 JPEG 需要优化哈夫曼表；若要关闭优化，请将渐进设为 0。"};
+        return awj::compat::unexpected{
+            awj::message("JPG 渐进 JPEG 需要优化哈夫曼表；若要关闭优化，请将渐进设为 0。", "Progressive JPG requires optimized Huffman tables. Use level 0 with --no-huffman.")};
       }
       if (cfg.alpha_policy == AlphaModePolicy::force) {
-        return std::unexpected{
-            "JPGLI 不支持 alpha 输出；请使用 --alpha auto/off，或选择支持透明通道的格式。"};
+        return awj::compat::unexpected{
+            awj::message("JPG 不支持 alpha 输出；请使用 --alpha auto/off，或选择支持透明通道的格式。", "JPG cannot store alpha. Use --alpha auto or off.")};
       }
       break;
   }
   if (!visual_quality_weights_are_valid()) {
-    return std::unexpected{
-        "视觉质量权重配置无效：GMSD_WEIGHT + MSSSIM_WEIGHT 必须等于 1。"};
+    return awj::compat::unexpected{
+        awj::message("视觉质量权重配置无效：GMSD_WEIGHT + MSSSIM_WEIGHT 必须等于 1。", "Invalid visual metric weights. They must sum to one.")};
   }
   if (cfg.visual_quality &&
       (*cfg.visual_quality < 1 || *cfg.visual_quality > 100)) {
-    return std::unexpected{"visual-quality 范围必须在 1 到 100 之间。"};
+    return awj::compat::unexpected{awj::message("visual-quality 范围必须在 1 到 100 之间。", "Visual quality must be between 1 and 100.")};
   }
   // visual_quality 未设置时 fallback 没有工作可做，因此允许默认值保留；一旦
   // 启用搜索，native backend 才读取该开关。
-  if (cfg.memory_limit_bytes > 0 &&
+  if (!cfg.unlock_memory_limit && cfg.memory_limit_bytes > 0 &&
       cfg.memory_limit_bytes < 64ull * 1024ull * 1024ull) {
-    return std::unexpected{
-        "memory-limit 不能低于 64MiB；使用 auto 可由程序自动估算。"};
+    return awj::compat::unexpected{
+        awj::message("--memory 不能低于 64MiB；使用 auto 可由程序自动估算。", "Memory must be at least 64MiB. Use auto for an automatic budget.")};
   }
   return {};
 }
 
-std::expected<void, std::string> validate_execution_config(
-    const AppConfig& cfg) {
-  if (cfg.output_format == OutputFormat::avif &&
-      cfg.avif_encoder == AvifEncoderMode::svt &&
-      cfg.chroma_mode != ChromaMode::auto_keep &&
-      cfg.chroma_mode != ChromaMode::yuv420) {
-    return std::unexpected{
-        "svt-av1-hdr AVIF encoder only supports 420 chroma；请使用 --chroma 420/auto，或改用 --avif-encoder aom。"};
+awj::compat::expected<void, std::string> validate_execution_config(const AppConfig& cfg) {
+  if (cfg.avif_encoder != AvifEncoderMode::automatic && cfg.avif_encoder != AvifEncoderMode::aom) {
+    return awj::compat::unexpected{awj::message("AVIF 编码器已移除；请将 avif_encoder 修正为 auto/aom。", "Removed AVIF encoder. Choose auto or aom.")};
   }
   return {};
 }
 
-std::expected<void, std::string> finalize_config_defaults(AppConfig& cfg,
+awj::compat::expected<void, std::string> finalize_config_defaults(AppConfig& cfg,
                                                           bool quality_was_set,
                                                           bool preset_was_set) {
+  cfg.write_log = cfg.write_summary = cfg.write_log || cfg.write_summary;
+#ifndef _WIN32
+  if (cfg.output_policy == OutputPolicy::shell) {
+    cfg.visual_quality.reset();
+    cfg.max_jobs = default_max_jobs();
+    // Preserve the configured admission value, including while a session unlock
+    // takes precedence; shell workers use the same effective-memory policy.
+  }
+#endif
   if (!quality_was_set && !preset_was_set) {
     cfg.quality = default_quality_for(cfg.output_format);
   }
@@ -852,172 +1274,52 @@ std::expected<void, std::string> finalize_config_defaults(AppConfig& cfg,
   return validate_config(cfg);
 }
 
-std::string help_text() {
-  std::string help = R"(AWJimage C++23
-=======================
+#include "cli_help.inc"
 
-默认后端：内置 native（libavif/AOM/zenrav1e/svt-av1-hdr/WebP/JXL/JPGLI）
-默认质量：PNG 无损，AVIF q@AVIF_QUALITY@，WebP q@WEBP_QUALITY@，JXL q@JXL_QUALITY@，JPGLI q@JPEGLI_QUALITY@
-质量范围：q1..q100；JXL 对 JPEG 输入优先使用原始码流级无损转封装，冲突时回退普通 JXL 编码；其他 WebP/JXL q100 为编码器无损；AVIF q100 仅对未请求改写色彩、alpha、位深或元数据的目标 YUV AVIF 输入原始流直通，其他输入使用 AOM 无损量化并按 auto 色度规则重编码；默认颜色表示始终为非 Identity 的 YUV；显式 --avif-encoder svt 不支持 q100/visual-quality 100、alpha、444/422 或高于 10-bit
-
-用法:
-  AWJ [选项]
-
-常用选项:
-  -i, --input <路径>          输入文件或目录，默认 @INPUT_PATH@
-  -o, --output <目录>         输出目录；默认与输入同目录
-  -f, --format <png|avif|webp|jxl|jpgli|jpegli> 输出格式，默认 avif；PNG 为无损 RGBA，JPGLI 生成 JPEG 兼容 bitstream，扩展名为 .jpg
-  -q, --quality <1-100>       编码质量，PNG 固定无损，AVIF 默认 @AVIF_QUALITY@，WebP 默认 @WEBP_QUALITY@，JXL 默认 @JXL_QUALITY@，JPGLI 默认 @JPEGLI_QUALITY@；JXL 对 JPEG 输入优先使用原始码流级无损转封装，冲突时回退普通 JXL 编码；其他 WebP/JXL 100 为编码器无损；JPGLI 100 表示最高质量 JPEG 兼容编码，不声明无损；AVIF 100 仅对未请求改写色彩、alpha、位深或元数据的目标 YUV AVIF 输入原始流直通，其他输入走 AOM 无损量化：默认 YUV 保留 420/422/444 采样但始终使用非 Identity matrix；--avif-color-representation source 仅在 RGB/RGBA 或 Identity 源时使用 RGB/GBR Identity；--avif-color-representation rgb 强制 Identity + 444。显式 --avif-encoder svt 不支持 AVIF 100。也接受 q90 或 0.9
-  --visual-quality <1-100>   视觉质量目标；存在时覆盖 --quality，100：JXL 对 JPEG 输入优先原始码流级无损转封装，其他 WebP/JXL 按编码器无损语义处理，JPGLI 按最高质量 JPEG 兼容编码处理，AVIF 仅对未请求改写色彩、alpha、位深或元数据的目标 YUV AVIF 输入直通，其他输入走 AOM 无损量化；默认 YUV 不会因无损自动切换 Identity。显式 --avif-encoder svt 时不支持 100；1..99 自动搜索最小体积达标候选
-                            1..99 会为每张图片重复编码、解码并计算指标；大图会明显增加耗时与内存，不需要自动质量搜索时请不要设置
-  --visual-quality-gpu       启用平台 GPU 加速 visual_quality 的 luma/GMSD/MS-SSIM 指标（Windows D3D11 / Linux Vulkan，默认）；codec 编码/解码仍走 native CPU 库，失败或小图会回退 CPU
-  --no-visual-quality-gpu    禁用 visual_quality GPU 指标路径，固定使用 CPU metric 路径
-  --visual-quality-fallback  visual_quality 搜索未达标时输出最接近目标的候选（默认）
-  --no-visual-quality-fallback visual_quality 搜索未达标时失败
-@WINDOWS_TIMESTAMP_OPTIONS@
-  -d, --bit-depth <位深>      AVIF 支持 8/10/12；JXL 不填保持原片；WebP 固定 @WEBP_BIT_DEPTH@；JPGLI 输出 JPEG 兼容 8-bit precision
-  --chroma <auto|444|422|420> AVIF/JPGLI 色度采样；AVIF auto 保留 YUV 源的 420/422/444，RGB/RGBA 转为 444，灰度或未知为 420；JPGLI auto 使用 Jpegli 默认采样；也可用 --444 / --422 / --420
-  --avif-color-representation <yuv|source|rgb> AVIF 颜色表示；默认 yuv，source 跟随源的 YUV 或 RGB Identity，rgb 强制 RGB(A)/GBR(A) Identity 与 4:4:4（自动选择 AOM）
-  --append-png-suffix        AVIF 输出额外添加 .png 后缀，实际字节仍为 AVIF
-  --jpegli-progressive-level <0|1|2> JPGLI 渐进级别；0 为顺序 JPEG，默认 2
-  --jpegli-optimize-huffman / --no-jpegli-optimize-huffman JPGLI 优化哈夫曼表；渐进级别大于 0 时必须开启
-  --jpegli-xyb               JPGLI 启用 Jpegli XYB 模式（实验）
-  --avif-encoder <auto|svt|svt-av1-hdr|aom|zenrav1e> AVIF 编码器选择，默认 auto；auto 默认 AOM，显式 svt 仅用于 420/8-10bit/无 alpha/非无损输入；AOM 单图上限 65536 边/2^30 像素，SVT 上限 16384x8704；超限后自动走大图链路（默认 zenrav1e，可优先 grid），再失败则报错
-  --alpha <force|auto|off>   透明通道策略：force 强制保留源 alpha，auto 保留非不透明 alpha，off 总是删除 alpha；AVIF 颜色与 alpha 都跟随请求质量，auto chroma 按源图选择
-  --svtav1hdr-crf <0-63>     svt-av1-hdr 专家 CRF；未指定时使用通用 quality，避免默认 quality 与默认 CRF 同时生效
-  --svtav1hdr-preset <0-13>  svt-av1-hdr preset；默认 @SVTAV1HDR_PRESET@
-  --svtav1hdr-tune <值>      svt-av1-hdr tune；默认 @SVTAV1HDR_TUNE@，UI 不提供修改入口
-  --svtav1hdr-keyint <1-999999> svt-av1-hdr keyint；默认 @SVTAV1HDR_KEYINT@，UI 不提供修改入口
-  --svtav1hdr-params <key=value> svt-av1-hdr 专家参数，可重复；按原样传给 --svtav1-params
-  --color-primaries <n>      AVIF CICP color primaries；未指定时保留源值（含 BT.2020 等 HDR 源），源与用户都没有时才回退 BT.709；AOM/libavif 与 svt-av1-hdr 可应用
-  --transfer-characteristics <n> AVIF CICP transfer characteristics；未指定时保留源值（含 PQ/HLG 等 HDR 传输函数），源与用户都没有时才回退 sRGB；AOM/libavif 与 svt-av1-hdr 可应用
-  --matrix-coefficients <n>  AVIF CICP matrix coefficients；未指定时保留源的有效非 Identity 值；YUV 中 Identity/未知值会对 BT.2020 源回退 BT.2020 NCL，其他源回退 BT.709；Identity 仅可与 --avif-color-representation source/rgb 配合；AOM/libavif 与 svt-av1-hdr 可应用
-  --color-range <0|1>        AVIF color range；显式指定时覆盖源值，未指定时保留源 PC/full 或 TV/limited，未知源使用 full；AOM/libavif 与 svt-av1-hdr 可应用
-  --mastering-display <值>   svt-av1-hdr mastering display metadata
-  --content-light <值>       svt-av1-hdr content light metadata
-  --experimental-encoders   启用实验 AVIF 编码器；默认开启，构建支持时可显式使用 zenrav1e
-  --no-experimental-encoders 禁用实验 AVIF 编码器选项
-  --experimental-clamped-grid-padding 允许 AVIF grid 规划在无可整除方案时使用较小的右列和底行 cell，保持原始尺寸不变，默认开启；奇数输出尺寸或奇数 cell 尺寸与 420/422 色度仍不兼容，需要 --chroma 444
-  --no-experimental-clamped-grid-padding 禁用 AVIF grid 较小边缘 cell；不可整除分割会报错
-  -p, --preset <名称>         从程序同目录 preset/ 按 JSONC 内 name 加载用户预设；未指定使用当前内置默认
-  --preset-file <路径>        加载指定 JSONC 用户预设；显式 CLI 参数始终覆盖预设
-  --list-presets              列出程序同目录 preset/ 中可用的用户预设及简介
-  -t, --threads <auto|数量>   总线程预算；auto/jthread/自动 按 CPU 线程数预留桌面余量，预算精确拆分为编码器线程与文件并发
-  --memory-limit <auto|大小>  内存限制；auto 为总内存 80% 与可用内存 50% 的较小值，可用 4GiB/4096MiB
-  --large-image-priority <zenrav1e|grid> 超过 AOM 单图上限后的自动大图优先路径；默认 zenrav1e，失败回退另一路径
-  --unlock-max-input-file-bytes / --unlock-20gib-limit 会话内解除默认 20 GiB 输入/运行时上限（默认关闭，不写入配置）
-  --no-unlock-max-input-file-bytes / --no-unlock-20gib-limit 保持默认 20 GiB 上限
-  --image-size-limit <auto|none|manual> 图片边长限制；manual 可配合 --max-width/--max-height/--max-long-edge/--max-short-edge
-  -m, --template <模板>       输出命名，最多 512 个字符，默认 @OUTPUT_TEMPLATE@
-  --speed <0-10>             统一速度参数；支持 AVIF/WebP/JXL；JPGLI/PNG 不支持
-  --allow-wic-fallback       Windows: 允许 native 解码器失败后使用 WIC 兜底；Linux: 接受但忽略
-  --no-wic-fallback          禁用 WIC 解码兜底
-  --close-on-finish / --no-close-on-finish 右键转换窗口完成后是否自动关闭
-  --option <key=value>       预留 native 高级选项，可重复；当前版本只记录与校验
-  --collision <策略>          overwrite / skip / number / time / random，默认 overwrite
-  --timeout-encode <分钟>     单张图片编码超时，默认 @ENCODE_TIMEOUT@
-  --strip                    去除 EXIF/ICC 等元数据，通常更小且更隐私
-  --keep-metadata            保留源元数据，取消 --strip
-  --summary                  写入 CSV 日志 summary.csv
-  --no-summary               不写入 CSV 日志 summary.csv
-  --log                      生成 log\awj.log
-  --no-log                   不生成日志文件
-  --skip-existing            已有输出时跳过
-  --overwrite                已有输出时覆盖，默认行为
-  --suffix-number            输出名按 name(1)、name(2) 避免重名
-  --suffix-time              输出名追加时间后缀
-  --suffix-random            输出名追加随机后缀
-  --help                     显示帮助
-
-模板变量:
-  {index}  图片序号，从 1 开始
-  {name}   原文件名，不含扩展名
-  {ext}    原扩展名，不含点
-  {date}   扫描日期，例如 20260514
-  {time}   扫描时间，例如 193005
-  {datetime} 日期时间，例如 20260514-193005
-  {unix}   Unix 时间戳
-  {rand}   每张图一个随机 8 位十六进制
-  {hash}   文件内容 FNV-1a 64 位哈希
-  {hash8}  文件内容哈希前 8 位
-  {sha256} 文件内容 SHA-256
-  {sha2568} 文件内容 SHA-256 前 8 位
-  {params} 编码参数，例如 q95t5 或 q95t5_444_10
-
-示例:
-  AWJ -i "D:\图片" -o Avifoutput -q q90
-  AWJ -i input --format webp --template "{name}-{date}"
-  AWJ -i input.png -o output.jxl --format jxl -q 90
-  AWJ -i input.png --format jpgli -q 95
-  AWJ -i input --visual-quality 92 --summary
-  AWJ -i input --chroma 444 --bit-depth 10
-)";
-  const auto replace_all = [](std::string& text, std::string_view from,
-                              std::string_view to) {
-    std::size_t pos = 0;
-    while ((pos = text.find(from, pos)) != std::string::npos) {
-      text.replace(pos, from.size(), to);
-      pos += to.size();
-    }
-  };
-  replace_all(help, "@AVIF_QUALITY@",
-              std::format("{}", default_quality_for(OutputFormat::avif)));
-  replace_all(help, "@WEBP_QUALITY@",
-              std::format("{}", default_quality_for(OutputFormat::webp)));
-  replace_all(help, "@JXL_QUALITY@",
-              std::format("{}", default_quality_for(OutputFormat::jxl)));
-  replace_all(help, "@JPEGLI_QUALITY@",
-              std::format("{}", default_quality_for(OutputFormat::jpgli)));
-  replace_all(help, "@SVTAV1HDR_CRF@",
-              std::format("{}", encoding_defaults::default_svtav1hdr_crf));
-  replace_all(help, "@SVTAV1HDR_PRESET@",
-              std::format("{}", encoding_defaults::default_svtav1hdr_preset));
-  replace_all(help, "@SVTAV1HDR_TUNE@",
-              std::string{encoding_defaults::default_svtav1hdr_tune});
-  replace_all(help, "@SVTAV1HDR_KEYINT@",
-              std::format("{}", encoding_defaults::default_svtav1hdr_keyint));
-  replace_all(help, "@INPUT_PATH@", encoding_defaults::default_input_path_text);
-  replace_all(help, "@WEBP_BIT_DEPTH@",
-              std::format("{}", encoding_defaults::default_webp_bit_depth));
-  replace_all(help, "@OUTPUT_TEMPLATE@",
-              encoding_defaults::default_output_template_text);
-#ifdef _WIN32
-  replace_all(help, "@WINDOWS_TIMESTAMP_OPTIONS@",
-              "  --preserve-creation-time    输出成功后保留源文件创建时间\n"
-              "  --preserve-modification-time 输出成功后保留源文件修改时间\n"
-              "  --preserve-access-time      输出成功后保留源文件访问时间\n"
-              "  --stdin-wgc-rgba16f <宽>x<高> 从 stdin 读取单帧 DXGI R16G16B16A16_FLOAT 线性 scRGB；必须配合 -o，不能与 -i 同用\n");
-#else
-  replace_all(help, "@WINDOWS_TIMESTAMP_OPTIONS@", "");
-#endif
-  replace_all(
-      help, "@ENCODE_TIMEOUT@",
-      std::format("{}", encoding_defaults::default_encode_timeout_minutes));
-  return help;
-}
-
-void print_help() {
-  const auto help = help_text();
-  std::println("{}", help);
-}
-
-std::expected<ParseResult, std::string> parse_arguments_impl(
+awj::compat::expected<ParseResult, std::string> parse_arguments_impl(
     const std::vector<std::wstring>& args, AppConfig cfg,
-    bool preset_base_active) {
-  // CLI 参数直接落到 AppConfig，确保命令行和 Slint UI 走同一套核心逻辑。
+    bool preset_base_active, ArgumentParsePolicy policy = {}) {
+  // 每层独立检查重复参数，完整配置只在最后一层校验。
   bool preset_was_set = preset_base_active;
   bool quality_was_set = false;
+  bool gain_map_was_set = false;
+  bool automatic_threads = policy.automatic_threads.value_or(!preset_base_active);
+  bool input_was_set = false;
+  bool affinity_was_set = false;
+  bool layer_count_was_set = false;
+  bool progressive_was_set = false;
+  AvifLayerConfig explicit_layers{};
+  std::optional<int> explicit_threads;
   std::optional<std::wstring> preset_name;
   std::optional<std::filesystem::path> preset_file;
   std::vector<std::filesystem::path> shell_inputs;
   std::vector<std::wstring> positional_args;
   std::vector<std::string> warnings;
+  std::array<std::optional<double>, 5> explicit_size_fields;
+  std::optional<ImageSizeLimitMode> explicit_size_mode;
+  const auto accept_size_field = [&](std::size_t slot, double value) {
+    if (explicit_size_fields[slot] && *explicit_size_fields[slot] != value) return false;
+    if (policy.override_inherited) {
+      if (slot == 0 && std::none_of(explicit_size_fields.begin() + 1,
+                                   explicit_size_fields.end(),
+                                   [](const auto& field) { return field.has_value(); })) {
+        cfg.image_size_limit.max_width.reset();
+        cfg.image_size_limit.max_height.reset();
+        cfg.image_size_limit.max_long_edge.reset();
+        cfg.image_size_limit.max_short_edge.reset();
+      } else if (slot != 0 && !explicit_size_fields[0]) {
+        cfg.image_size_limit.scale_percent.reset();
+      }
+    }
+    explicit_size_fields[slot] = value;
+    return true;
+  };
 
   auto require_value = [&](std::size_t& index, std::wstring_view option)
-      -> std::expected<std::wstring, std::string> {
+      -> awj::compat::expected<std::wstring, std::string> {
     if (index + 1 >= args.size()) {
-      return std::unexpected{std::format(
-          "{} 需要一个参数。请在该选项后补充具体值，例如路径、数字或枚举值。",
+      return awj::compat::unexpected{awj::message_format("{} 需要一个参数。请在该选项后补充具体值，例如路径、数字或枚举值。",
+        "{} requires a value.",
           config_detail::narrow_ascii_for_diagnostics(option))};
     }
     ++index;
@@ -1026,22 +1328,109 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
 
   for (std::size_t i = 0; i < args.size(); ++i) {
     const auto lower = config_detail::lower_copy(args[i]);
+    if (policy.conversion_only &&
+        (lower == L"-h" || lower == L"--help" || lower == L"--help-all" || lower == L"-v" || lower == L"--version" || lower == L"--lang" ||
+         lower == L"-p" || lower == L"--preset" || lower == L"--preset-file" ||
+         lower == L"--shell-convert" ||
+         lower.starts_with(L"--studio-"))) {
+      return awj::compat::unexpected{awj::message_format("预设 CLI 只能包含转换参数，不能使用控制选项 {}。",
+        "Preset arguments cannot contain the control option {}.",
+          config_detail::narrow_ascii_for_diagnostics(args[i]))};
+    }
 
-    if (lower == L"-h" || lower == L"--help") {
-      print_help();
+    if (lower == L"--lang") {
+      const auto value = require_value(i, args[i]);
+      if (!value || !parse_language(*value)) return awj::compat::unexpected{awj::message("--lang 只支持 auto、zh、en。", "--lang accepts auto, zh or en.")};
+      continue;
+    }
+    if (lower == L"-h" || lower == L"--help" || lower == L"--help-all") {
+      print_help(lower == L"--help-all");
       return ParseResult{.should_exit = true, .exit_code = 0, .config = cfg};
+    }
+
+    if (lower == L"-v" || lower == L"--version") {
+      awj::compat::println("AWJimage {}", AWJ_BUILD_VERSION);
+      return ParseResult{.should_exit = true, .exit_code = 0, .config = cfg};
+    }
+
+    if (lower == L"--avif-progressive" || lower == L"--no-avif-progressive") {
+      if (policy.override_inherited && !progressive_was_set &&
+          !layer_count_was_set &&
+          std::none_of(explicit_layers.layers.begin(), explicit_layers.layers.end(),
+                       [](const auto& layer) { return layer.specified(); })) {
+        cfg.avif_layers = {};
+      }
+      progressive_was_set = true;
+      cfg.avif_layers.automatic = lower == L"--avif-progressive";
+      continue;
+    }
+    if (lower == L"--avif-layers") {
+      const auto value = require_value(i, args[i]);
+      if (!value) return awj::compat::unexpected{value.error()};
+      const auto count = config_detail::parse_int_range(*value, 2, max_avif_layers, "avif-layers");
+      if (!count) return awj::compat::unexpected{count.error()};
+      if (layer_count_was_set || (!policy.override_inherited && cfg.avif_layers.count))
+        return awj::compat::unexpected{awj::message("渐进总层数不能重复指定。", "Specify the progressive layer count only once.")};
+      if (policy.override_inherited && !progressive_was_set)
+        cfg.avif_layers.automatic = false;
+      layer_count_was_set = true;
+      cfg.avif_layers.count = *count;
+      if (policy.override_inherited) {
+        for (int slot = *count; slot < max_avif_layers; ++slot) {
+          if (!explicit_layers.layers[slot].specified()) cfg.avif_layers.layers[slot] = {};
+        }
+      }
+      continue;
+    }
+    if (lower == L"--avif-layer-size" || lower == L"--avif-layer-scale" ||
+        lower == L"--avif-layer-quality" || lower == L"--avif-layer-alpha-quality") {
+      const auto value = require_value(i, args[i]);
+      if (!value) return awj::compat::unexpected{value.error()};
+      if (policy.override_inherited) {
+        if (auto set = set_avif_layer_option(explicit_layers, lower, *value); !set)
+          return awj::compat::unexpected{set.error()};
+        for (int slot = 0; slot < max_avif_layers; ++slot) {
+          const auto& source = explicit_layers.layers[slot];
+          auto& target = cfg.avif_layers.layers[slot];
+          if (source.size || source.scale) {
+            target.size = source.size;
+            target.scale = source.scale;
+          }
+          if (source.quality) target.quality = source.quality;
+          if (source.alpha_quality) target.alpha_quality = source.alpha_quality;
+        }
+      } else if (auto set = set_avif_layer_option(cfg.avif_layers, lower, *value); !set) {
+        return awj::compat::unexpected{set.error()};
+      }
+      continue;
+    }
+
+    if (lower == L"--jpeg-lossless" || lower == L"--no-jpeg-lossless") {
+      cfg.jxl_jpeg_lossless = lower == L"--jpeg-lossless";
+      continue;
+    }
+
+    if (lower == L"--scale") {
+      const auto value = require_value(i, args[i]);
+      if (!value) return awj::compat::unexpected{value.error()};
+      const auto parsed = parse_scale_percent(*value);
+      if (!parsed) return awj::compat::unexpected{parsed.error()};
+      if (!accept_size_field(0, *parsed)) return awj::compat::unexpected{awj::message("重复的缩放比例互相矛盾。", "Conflicting scale percentages.")};
+      cfg.image_size_limit.scale_percent = *parsed;
+      continue;
     }
 
     if (lower == L"-i" || lower == L"--input") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
-      const auto path = normalize_path_argument(*value, "输入路径");
+      const auto path = normalize_path_argument(*value, awj::message("输入路径", "Input path"));
       if (!path) {
-        return std::unexpected{path.error()};
+        return awj::compat::unexpected{path.error()};
       }
       cfg.input_path = *path;
+      input_was_set = true;
       shell_inputs.push_back(*path);
       continue;
     }
@@ -1049,25 +1438,26 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"-o" || lower == L"--output") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
-      const auto path = normalize_path_argument(*value, "输出目录");
+      const auto path = normalize_path_argument(*value, awj::message("输出目录", "Output directory"));
       if (!path) {
-        return std::unexpected{path.error()};
+        return awj::compat::unexpected{path.error()};
       }
       cfg.output_dir = *path;
       continue;
     }
 
-    if (lower == L"-f" || lower == L"--format" || lower == L"--output-format") {
+    if (lower == L"-f" || lower == L"--format") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto format = config_detail::parse_output_format(*value);
       if (!format) {
-        return std::unexpected{
-            std::format("输出格式不支持: {}。可选值：png、avif、webp、jxl、jpgli、jpegli。",
+        return awj::compat::unexpected{
+            awj::message_format("输出格式不支持: {}。可选值：png、avif、webp、jxl、jpg。",
+        "Unsupported output format {}. Choose png, avif, webp, jxl or jpg.",
                         config_detail::narrow_ascii_for_diagnostics(*value))};
       }
       cfg.output_format = *format;
@@ -1079,27 +1469,10 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
       continue;
     }
 
-    if (lower == L"--output-policy") {
+    if (lower == L"-m" || lower == L"--template") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
-      }
-      const auto policy = config_detail::lower_copy(*value);
-      if (policy == L"shell") {
-        cfg.output_policy = OutputPolicy::shell;
-      } else if (policy == L"normal") {
-        cfg.output_policy = OutputPolicy::normal;
-      } else {
-        return std::unexpected{"output-policy 只支持 normal 或 shell。"};
-      }
-      continue;
-    }
-
-    if (lower == L"-m" || lower == L"--template" ||
-        lower == L"--output-template") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       cfg.output_template = *value;
       continue;
@@ -1108,10 +1481,10 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"-p" || lower == L"--preset") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       if (value->empty()) {
-        return std::unexpected{"--preset 名称不能为空。"};
+        return awj::compat::unexpected{awj::message("--preset 名称不能为空。", "The preset name cannot be empty.")};
       }
       preset_name = *value;
       continue;
@@ -1120,11 +1493,11 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"--preset-file") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
-      const auto path = normalize_path_argument(*value, "预设文件路径");
+      const auto path = normalize_path_argument(*value, awj::message("预设文件路径", "Preset path"));
       if (!path) {
-        return std::unexpected{path.error()};
+        return awj::compat::unexpected{path.error()};
       }
       preset_file = *path;
       continue;
@@ -1133,26 +1506,26 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"-q" || lower == L"--quality") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto quality = config_detail::parse_quality(*value);
       if (!quality) {
-        return std::unexpected{quality.error()};
+        return awj::compat::unexpected{quality.error()};
       }
       cfg.quality = *quality;
       quality_was_set = true;
       continue;
     }
 
-    if (lower == L"--visual-quality" || lower == L"--visual_quality") {
+    if (lower == L"--visual-quality") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto visual_quality =
-          config_detail::parse_int_range(*value, 1, 100, "visual-quality");
+          config_detail::parse_quality(*value);
       if (!visual_quality) {
-        return std::unexpected{visual_quality.error()};
+        return awj::compat::unexpected{visual_quality.error()};
       }
       cfg.visual_quality = *visual_quality;
       continue;
@@ -1161,7 +1534,7 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"--studio-cancel-event") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       cfg.studio_cancel_event_name = *value;
       continue;
@@ -1170,70 +1543,58 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"--studio-queue-manifest") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
-      cfg.studio_queue_manifest = *value;
+      cfg.studio_queue_manifest = path_from_argument_text(*value);
+      continue;
+    }
+
+    if (lower == L"--studio-input-limit-bytes") {
+      const auto text = require_value(i, args[i]);
+      if (!text) return awj::compat::unexpected{text.error()};
+      const auto value = config_detail::scan_number<std::uint64_t>(*text);
+      if (!value || !*value || cfg.studio_input_limit_bytes)
+        return awj::compat::unexpected{awj::message("studio-input-limit-bytes 必须是非零 uint64 字节值且只能指定一次。", "Input limit must be a nonzero byte count specified once.")};
+      cfg.studio_input_limit_bytes = *value;
       continue;
     }
 
     if (lower == L"--studio-large-action") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto lower_value = config_detail::lower_copy(*value);
-      if (lower_value != L"grid" && lower_value != L"zenrav1e") {
-        return std::unexpected{"studio-large-action 只支持 grid 或 zenrav1e。"};
+      if (lower_value != L"grid") {
+        return awj::compat::unexpected{awj::message("studio-large-action 只支持 grid；旧编码路径已移除。", "Only grid is supported for large images.")};
       }
       cfg.studio_large_action = lower_value;
       continue;
     }
 
 
-    if (lower == L"--large-image-priority") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      const auto lower_value = config_detail::lower_copy(*value);
-      if (lower_value != L"zenrav1e" && lower_value != L"grid") {
-        return std::unexpected{"large-image-priority 只支持 zenrav1e 或 grid。"};
-      }
-      cfg.large_image_priority = lower_value;
+
+    if (lower == L"--unlock-memory-limit" || lower == L"--no-unlock-memory-limit") {
+      cfg.unlock_memory_limit = lower == L"--unlock-memory-limit";
       continue;
     }
 
-    if (lower == L"--unlock-max-input-file-bytes" ||
-        lower == L"--unlock-20gib-limit") {
+    if (lower == L"--unlock-max-input-file-bytes") {
       cfg.unlock_max_input_file_bytes = true;
       continue;
     }
 
-    if (lower == L"--no-unlock-max-input-file-bytes" ||
-        lower == L"--no-unlock-20gib-limit") {
+    if (lower == L"--no-unlock-max-input-file-bytes") {
       cfg.unlock_max_input_file_bytes = false;
       continue;
     }
 
-    if (lower == L"--visual-quality-gpu" || lower == L"--visual_quality_gpu") {
-      cfg.visual_quality_gpu = true;
-      continue;
-    }
-
-    if (lower == L"--no-visual-quality-gpu" ||
-        lower == L"--no_visual_quality_gpu") {
-      cfg.visual_quality_gpu = false;
-      continue;
-    }
-
-    if (lower == L"--visual-quality-fallback" ||
-        lower == L"--visual_quality_fallback") {
+    if (lower == L"--visual-quality-fallback") {
       cfg.visual_quality_fallback = true;
       continue;
     }
 
-    if (lower == L"--no-visual-quality-fallback" ||
-        lower == L"--no_visual_quality_fallback") {
+    if (lower == L"--no-visual-quality-fallback") {
       cfg.visual_quality_fallback = false;
       continue;
     }
@@ -1253,51 +1614,49 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     }
 #endif
 
-    if (lower == L"-d" || lower == L"--depth" || lower == L"--bit-depth" ||
-        lower == L"--bitdepth") {
+    if (lower == L"-d" || lower == L"--depth") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto bit_depth =
           config_detail::parse_int_range(*value, 1, 16, "bit-depth");
       if (!bit_depth) {
-        return std::unexpected{bit_depth.error()};
+        return awj::compat::unexpected{bit_depth.error()};
       }
       cfg.bit_depth = std::optional<int>{*bit_depth};
       continue;
     }
 
-    if (lower == L"--chroma" || lower == L"--sampling" ||
-        lower == L"--subsampling") {
+    if (lower == L"--chroma") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto chroma = config_detail::parse_chroma(*value);
       if (!chroma) {
-        return std::unexpected{
-            std::format("chroma 不支持: {}。可选值：auto、444、422、420。",
+        return awj::compat::unexpected{
+            awj::message_format("chroma 不支持: {}。可选值：auto、444、422、420、400。",
+        "Invalid chroma {}. Choose auto, 444, 422, 420 or 400.",
                         config_detail::narrow_ascii_for_diagnostics(*value))};
       }
       cfg.chroma_mode = *chroma;
       continue;
     }
 
-    if (lower == L"--avif-color-representation" ||
-        lower == L"--avif_color_representation") {
+    if (lower == L"--color") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto representation =
-          config_detail::parse_avif_color_representation(*value);
+          config_detail::parse_color_representation(*value);
       if (!representation) {
-        return std::unexpected{std::format(
-            "avif-color-representation 不支持: {}。可选值：yuv、source、rgb。",
+        return awj::compat::unexpected{awj::message_format("color 不支持: {}。可选值：yuv、source、rgb、xyb。",
+        "Invalid color {}. Choose yuv, source, rgb or xyb.",
             config_detail::narrow_ascii_for_diagnostics(*value))};
       }
-      cfg.avif_color_representation = *representation;
+      cfg.color_representation = *representation;
       continue;
     }
 
@@ -1305,23 +1664,50 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
       cfg.append_png_suffix = true;
       continue;
     }
+    if (lower == L"--gainmap") {
+      const auto value = require_value(i, args[i]);
+      if (!value) return awj::compat::unexpected{value.error()};
+      const auto mode = parse_gain_map(config_detail::narrow_ascii_for_diagnostics(*value));
+      if (!mode) return awj::compat::unexpected{awj::message("无效的 --gainmap 模式。", "Invalid --gainmap mode. See --help-all.")};
+      cfg.gain_map = *mode;
+      gain_map_was_set = true;
+      continue;
+    }
+    if (lower == L"--animation-tune") {
+      const auto value = require_value(i, args[i]);
+      if (!value) return awj::compat::unexpected{value.error()};
+      const auto mode = config_detail::lower_copy(*value);
+      {
+        if (mode == L"auto") cfg.avif_animation_tune = AvifAnimationTune::automatic;
+        else if (mode == L"ssim") cfg.avif_animation_tune = AvifAnimationTune::ssim;
+        else if (mode == L"psnr") cfg.avif_animation_tune = AvifAnimationTune::psnr;
+        else return awj::compat::unexpected{awj::message("animation-tune 只支持 auto、ssim、psnr。", "--animation-tune accepts auto, ssim or psnr.")};
+      }
+      continue;
+    }
+    if (lower == L"--keyframe") {
+      const auto value = require_value(i, args[i]);
+      if (!value) return awj::compat::unexpected{value.error()};
+      const auto count = config_detail::parse_int_range(*value, 0, std::numeric_limits<int>::max(), "keyframe");
+      if (!count) return awj::compat::unexpected{count.error()};
+      if (*count < 0) return awj::compat::unexpected{awj::message("keyframe 必须大于等于 0。", "--keyframe must be non-negative.")};
+      cfg.avif_animation_keyframe = *count;
+      continue;
+    }
     if (lower == L"--no-append-png-suffix") {
       cfg.append_png_suffix = false;
       continue;
     }
 
-    if (lower == L"--jpegli-progressive-level" ||
-        lower == L"--jpgli-progressive-level" ||
-        lower == L"--jpegli-progressive_level" ||
-        lower == L"--jpgli-progressive_level") {
+    if (lower == L"--jpg-progressive") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto level =
-          config_detail::parse_int_range(*value, 0, 2, "jpegli-progressive-level");
+          config_detail::parse_int_range(*value, 0, 2, "jpg-progressive");
       if (!level) {
-        return std::unexpected{level.error()};
+        return awj::compat::unexpected{level.error()};
       }
       cfg.jpegli_progressive_level = *level;
       if (cfg.jpegli_progressive_level > 0) {
@@ -1330,89 +1716,41 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
       continue;
     }
 
-    if (lower == L"--jpegli-progressive" ||
-        lower == L"--jpgli-progressive") {
-      cfg.jpegli_progressive_level = 2;
-      cfg.jpegli_optimize_huffman = true;
+    if (lower == L"--huffman" || lower == L"--no-huffman") {
+      cfg.jpegli_optimize_huffman = lower == L"--huffman";
       continue;
     }
 
-    if (lower == L"--no-jpegli-progressive" ||
-        lower == L"--no-jpgli-progressive") {
-      cfg.jpegli_progressive_level = 0;
-      continue;
-    }
-
-    if (lower == L"--jpegli-optimize-huffman" ||
-        lower == L"--jpgli-optimize-huffman" ||
-        lower == L"--jpegli-optimize-huffman-table" ||
-        lower == L"--jpgli-optimize-huffman-table") {
-      cfg.jpegli_optimize_huffman = true;
-      continue;
-    }
-
-    if (lower == L"--no-jpegli-optimize-huffman" ||
-        lower == L"--no-jpgli-optimize-huffman" ||
-        lower == L"--jpegli-fixed-huffman" ||
-        lower == L"--jpgli-fixed-huffman" ||
-        lower == L"--jpegli-fixed-code" ||
-        lower == L"--jpgli-fixed-code") {
-      cfg.jpegli_optimize_huffman = false;
-      continue;
-    }
-
-    if (lower == L"--jpegli-xyb" || lower == L"--jpgli-xyb" ||
-        lower == L"--jpegli-xyz" || lower == L"--jpgli-xyz") {
-      cfg.jpegli_xyb = true;
-      continue;
-    }
-
-    if (lower == L"--no-jpegli-xyb" || lower == L"--no-jpgli-xyb" ||
-        lower == L"--no-jpegli-xyz" || lower == L"--no-jpgli-xyz") {
-      cfg.jpegli_xyb = false;
-      continue;
-    }
-
-    if (lower == L"--avif-encoder" || lower == L"--avif_encoder") {
+    if (lower == L"--avif-encoder") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto encoder = config_detail::parse_avif_encoder(*value);
       if (!encoder) {
-        return std::unexpected{
-            std::format("AVIF encoder 不支持: "
-                        "{}。可选值：auto、svt、svt-av1-hdr、aom、zenrav1e。",
+        return awj::compat::unexpected{
+            awj::message_format("AVIF encoder 不支持: "
+                        "{}。仅支持 auto/aom；旧 SVT/Zen 编码器已移除。",
+        "Invalid AVIF encoder {}. Choose auto or aom.",
                         config_detail::narrow_ascii_for_diagnostics(*value))};
       }
       cfg.avif_encoder = *encoder;
       continue;
     }
 
-    if (lower == L"--alpha" || lower == L"--alpha-mode" ||
-        lower == L"--alpha_mode") {
+    if (lower == L"--alpha") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
-      const auto policy = config_detail::parse_alpha_policy(*value);
-      if (!policy) {
-        return std::unexpected{
-            std::format("alpha 不支持: {}。可选值：force、auto、off。",
+      const auto alpha_policy = config_detail::parse_alpha_policy(*value);
+      if (!alpha_policy) {
+        return awj::compat::unexpected{
+            awj::message_format("alpha 不支持: {}。可选值：force、auto、off。",
+        "Invalid alpha mode {}. Choose force, auto or off.",
                         config_detail::narrow_ascii_for_diagnostics(*value))};
       }
-      cfg.alpha_policy = *policy;
-      continue;
-    }
-
-    if (lower == L"--experimental-encoders" ||
-        lower == L"--enable-experimental-encoders") {
-      cfg.enable_experimental_encoders = true;
-      continue;
-    }
-
-    if (lower == L"--no-experimental-encoders") {
-      cfg.enable_experimental_encoders = false;
+      cfg.alpha_policy = *alpha_policy;
       continue;
     }
 
@@ -1426,109 +1764,114 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
       continue;
     }
 
-    if (lower == L"--444" || lower == L"--yuv444") {
-      cfg.chroma_mode = ChromaMode::yuv444;
-      continue;
-    }
-
-    if (lower == L"--422" || lower == L"--yuv422") {
-      cfg.chroma_mode = ChromaMode::yuv422;
-      continue;
-    }
-
-    if (lower == L"--420" || lower == L"--yuv420") {
-      cfg.chroma_mode = ChromaMode::yuv420;
-      continue;
-    }
-
-    if (lower == L"-t" || lower == L"-j" || lower == L"--threads" ||
-        lower == L"--jobs" || lower == L"--max-jobs") {
+    if (lower == L"-t" || lower == L"--threads") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto jobs = config_detail::parse_auto_jobs(*value);
       if (!jobs) {
-        return std::unexpected{jobs.error()};
+        return awj::compat::unexpected{jobs.error()};
       }
       cfg.max_jobs = *jobs;
+      const auto mode = config_detail::lower_copy(*value);
+      automatic_threads = mode == L"auto" || mode == L"jthread" || mode == L"自动";
+      explicit_threads = automatic_threads ? std::nullopt : std::optional{*jobs};
       continue;
     }
 
-    if (lower == L"--memory-limit" || lower == L"--memory") {
+    if (lower == L"--cpu-affinity") {
+      if (affinity_was_set || (!policy.override_inherited && !cfg.cpu_affinity.empty()))
+        return awj::compat::unexpected{awj::message("cpu-affinity 只能指定一次。", "Specify CPU affinity only once.")};
+      const auto value = require_value(i, args[i]);
+      if (!value) return awj::compat::unexpected{value.error()};
+      auto cpus = config_detail::parse_cpu_affinity(*value);
+      if (!cpus) return awj::compat::unexpected{cpus.error()};
+      affinity_was_set = true;
+      cfg.cpu_affinity = std::move(*cpus);
+      continue;
+    }
+
+    if (lower == L"--memory") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto memory_limit = config_detail::parse_memory_limit(*value);
       if (!memory_limit) {
-        return std::unexpected{memory_limit.error()};
+        return awj::compat::unexpected{memory_limit.error()};
       }
       cfg.memory_limit_bytes = *memory_limit;
       continue;
     }
 
-    if (lower == L"--image-size-limit") {
+    if (lower == L"--resize") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto mode = config_detail::parse_image_size_limit_mode(*value);
       if (!mode) {
-        return std::unexpected{"image-size-limit 只支持 auto、none 或 manual。"};
+        return awj::compat::unexpected{awj::message("image-size-limit 支持 auto、none、upscale、downscale、fixed（兼容 manual）。", "--resize accepts auto, none, manual, upscale, downscale or fixed.")};
       }
+      if (explicit_size_mode && *explicit_size_mode != *mode) return awj::compat::unexpected{awj::message("重复的尺寸模式互相矛盾。", "Conflicting resize modes.")};
+      explicit_size_mode = *mode;
       cfg.image_size_limit.mode = *mode;
       continue;
     }
 
-    if (lower == L"--max-width" || lower == L"--image-max-width") {
+    if (lower == L"--width") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed = config_detail::parse_int_range(*value, 1, 1000000, "max-width");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
+      if (!accept_size_field(1, *parsed)) return awj::compat::unexpected{awj::message("重复的宽度参数互相矛盾。", "Conflicting widths.")};
       cfg.image_size_limit.max_width = *parsed;
       continue;
     }
 
-    if (lower == L"--max-height" || lower == L"--image-max-height") {
+    if (lower == L"--height") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed = config_detail::parse_int_range(*value, 1, 1000000, "max-height");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
+      if (!accept_size_field(2, *parsed)) return awj::compat::unexpected{awj::message("重复的高度参数互相矛盾。", "Conflicting heights.")};
       cfg.image_size_limit.max_height = *parsed;
       continue;
     }
 
-    if (lower == L"--max-long-edge" || lower == L"--image-max-long-edge") {
+    if (lower == L"--long-edge") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed = config_detail::parse_int_range(*value, 1, 1000000, "max-long-edge");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
+      if (!accept_size_field(3, *parsed)) return awj::compat::unexpected{awj::message("重复的长边参数互相矛盾。", "Conflicting long edges.")};
       cfg.image_size_limit.max_long_edge = *parsed;
       continue;
     }
 
-    if (lower == L"--max-short-edge" || lower == L"--image-max-short-edge") {
+    if (lower == L"--short-edge") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed = config_detail::parse_int_range(*value, 1, 1000000, "max-short-edge");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
+      if (!accept_size_field(4, *parsed)) return awj::compat::unexpected{awj::message("重复的短边参数互相矛盾。", "Conflicting short edges.")};
       cfg.image_size_limit.max_short_edge = *parsed;
       continue;
     }
@@ -1536,11 +1879,11 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"--speed") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto speed = config_detail::parse_int_range(*value, 0, 10, "speed");
       if (!speed) {
-        return std::unexpected{speed.error()};
+        return awj::compat::unexpected{speed.error()};
       }
       cfg.speed = *speed;
       continue;
@@ -1551,7 +1894,7 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
       cfg.allow_wic_fallback = true;
 #else
       cfg.allow_wic_fallback = false;
-      warnings.emplace_back("Linux 不支持 WIC fallback；--allow-wic-fallback 已忽略。");
+      warnings.emplace_back(awj::message("Linux 不支持 WIC fallback；--allow-wic-fallback 已忽略。", "WIC fallback is unavailable on Linux. Ignoring --allow-wic-fallback."));
 #endif
       continue;
     }
@@ -1571,91 +1914,15 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
       continue;
     }
 
-    if (lower == L"--svtav1hdr-crf" || lower == L"--svt-av1-hdr-crf") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      const auto crf =
-          config_detail::parse_int_range(*value, 0, 63, "svtav1hdr-crf");
-      if (!crf) {
-        return std::unexpected{crf.error()};
-      }
-      cfg.svtav1hdr_crf = *crf;
-      continue;
-    }
-
-    if (lower == L"--svtav1hdr-preset" || lower == L"--svt-av1-hdr-preset") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      const auto preset =
-          config_detail::parse_int_range(*value, 0, 13, "svtav1hdr-preset");
-      if (!preset) {
-        return std::unexpected{preset.error()};
-      }
-      cfg.svtav1hdr_preset = *preset;
-      continue;
-    }
-
-    if (lower == L"--svtav1hdr-tune" || lower == L"--svt-av1-hdr-tune") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      if (auto valid = config_detail::validate_svtav1hdr_ascii_text(
-              *value, "svtav1hdr-tune");
-          !valid) {
-        return std::unexpected{valid.error()};
-      }
-      cfg.svtav1hdr_tune = config_detail::narrow_ascii(*value);
-      continue;
-    }
-
-    if (lower == L"--svtav1hdr-keyint" || lower == L"--svt-av1-hdr-keyint") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      const auto keyint =
-          config_detail::parse_int_range(*value, 1, 999999, "svtav1hdr-keyint");
-      if (!keyint) {
-        return std::unexpected{keyint.error()};
-      }
-      cfg.svtav1hdr_keyint = *keyint;
-      continue;
-    }
-
-    if (lower == L"--svtav1hdr-params" || lower == L"--svt-av1-hdr-params") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      if (auto valid = config_detail::validate_native_key_value_option(
-              *value, "--svtav1hdr-params");
-          !valid) {
-        return std::unexpected{valid.error()};
-      }
-      try {
-        cfg.svtav1hdr_params.push_back(*value);
-      } catch (const std::bad_alloc&) {
-        return std::unexpected{"svtav1hdr 参数列表内存不足。"};
-      } catch (const std::length_error&) {
-        return std::unexpected{"svtav1hdr 参数列表尺寸超过运行时限制。"};
-      }
-      continue;
-    }
-
     if (lower == L"--color-primaries") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed =
           config_detail::parse_int_range(*value, 0, 255, "color-primaries");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
       cfg.color_primaries = *parsed;
       continue;
@@ -1664,12 +1931,12 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"--transfer-characteristics") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed = config_detail::parse_int_range(
           *value, 0, 255, "transfer-characteristics");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
       cfg.transfer_characteristics = *parsed;
       continue;
@@ -1678,12 +1945,12 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"--matrix-coefficients") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed =
           config_detail::parse_int_range(*value, 0, 255, "matrix-coefficients");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
       cfg.matrix_coefficients = *parsed;
       continue;
@@ -1692,84 +1959,40 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
     if (lower == L"--color-range") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto parsed =
           config_detail::parse_int_range(*value, 0, 1, "color-range");
       if (!parsed) {
-        return std::unexpected{parsed.error()};
+        return awj::compat::unexpected{parsed.error()};
       }
       cfg.color_range = *parsed;
       continue;
     }
 
-    if (lower == L"--mastering-display") {
+    if (lower == L"--timeout") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
-      }
-      if (auto valid = config_detail::validate_svtav1hdr_text(
-              *value, "mastering-display");
-          !valid) {
-        return std::unexpected{valid.error()};
-      }
-      cfg.mastering_display = *value;
-      continue;
-    }
-
-    if (lower == L"--content-light") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      if (auto valid =
-              config_detail::validate_svtav1hdr_text(*value, "content-light");
-          !valid) {
-        return std::unexpected{valid.error()};
-      }
-      cfg.content_light = *value;
-      continue;
-    }
-
-    if (lower == L"--timeout-encode") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto timeout =
-          config_detail::parse_int_range(*value, 1, 24 * 60, "timeout-encode");
+          config_detail::parse_int_range(*value, 1, 24 * 60, "timeout");
       if (!timeout) {
-        return std::unexpected{timeout.error()};
+        return awj::compat::unexpected{timeout.error()};
       }
       cfg.encode_timeout_minutes = *timeout;
       continue;
     }
 
-    if (lower == L"--option") {
-      const auto value = require_value(i, args[i]);
-      if (!value) {
-        return std::unexpected{value.error()};
-      }
-      if (auto valid = config_detail::validate_native_option(*value); !valid) {
-        return std::unexpected{valid.error()};
-      }
-      continue;
-    }
-
-    if (lower == L"--define") {
-      return std::unexpected{
-          "--define 是旧外部后端选项，当前版本仅支持 native 编码。"};
-    }
-
     if (lower == L"--collision") {
       const auto value = require_value(i, args[i]);
       if (!value) {
-        return std::unexpected{value.error()};
+        return awj::compat::unexpected{value.error()};
       }
       const auto collision = config_detail::parse_collision(*value);
       if (!collision) {
-        return std::unexpected{std::format(
-            "冲突策略不支持: {}。可选值：overwrite、skip、number、time、random。",
+        return awj::compat::unexpected{awj::message_format("冲突策略不支持: {}。可选值：overwrite、skip、number、time、random。",
+        "Invalid collision mode {}. Choose overwrite, skip, number, time or random.",
             config_detail::narrow_ascii_for_diagnostics(*value))};
       }
       cfg.collision_mode = *collision;
@@ -1786,87 +2009,58 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
       continue;
     }
 
-    if (lower == L"--overwrite") {
-      cfg.collision_mode = CollisionMode::overwrite;
+    if (lower == L"--log" || lower == L"--no-log") {
+      cfg.write_log = cfg.write_summary = lower == L"--log";
       continue;
     }
 
-    if (lower == L"--skip-existing") {
-      cfg.collision_mode = CollisionMode::skip;
+    if (lower == L"--delete-source" || lower == L"--no-delete-source") {
+      cfg.delete_source = lower == L"--delete-source";
       continue;
     }
 
-    if (lower == L"--suffix-number") {
-      cfg.collision_mode = CollisionMode::suffix_number;
-      continue;
-    }
-
-    if (lower == L"--suffix-time") {
-      cfg.collision_mode = CollisionMode::suffix_time;
-      continue;
-    }
-
-    if (lower == L"--suffix-random") {
-      cfg.collision_mode = CollisionMode::suffix_random;
-      continue;
-    }
-
-    if (lower == L"--summary") {
-      cfg.write_summary = true;
-      continue;
-    }
-
-    if (lower == L"--no-summary") {
-      cfg.write_summary = false;
-      continue;
-    }
-
-    if (lower == L"--log") {
-      cfg.write_log = true;
-      continue;
-    }
-
-    if (lower == L"--no-log") {
-      cfg.write_log = false;
-      continue;
-    }
-
-    if (!args[i].empty() && args[i].front() != L'-') {
+    if (!policy.conversion_only && !args[i].empty() && args[i].front() != L'-') {
       positional_args.push_back(args[i]);
+      input_was_set = true;
       continue;
     }
 
-    return std::unexpected{std::format(
-        "未知参数: {}", config_detail::narrow_ascii_for_diagnostics(args[i]))};
+    return awj::compat::unexpected{awj::message_format("未知参数: {}",
+        "Unknown option: {}", config_detail::narrow_ascii_for_diagnostics(args[i]))};
   }
 
   if (cfg.output_policy == OutputPolicy::shell) {
     for (const auto& arg : positional_args) {
-      shell_inputs.emplace_back(arg);
+      shell_inputs.push_back(path_from_argument_text(arg));
     }
     if (shell_inputs.empty()) {
       shell_inputs.push_back(cfg.input_path);
     }
   } else if (!positional_args.empty()) {
-    return std::unexpected{std::format(
-        "未知参数: {}",
+    return awj::compat::unexpected{awj::message_format("未知参数: {}",
+        "Unknown option: {}",
         config_detail::narrow_ascii_for_diagnostics(positional_args.front()))};
   }
 
-  if (auto valid =
-          finalize_config_defaults(cfg, quality_was_set, preset_was_set);
-      !valid) {
-    return std::unexpected{valid.error()};
+  if (policy.finalize) {
+    if (gain_map_was_set && !supports_color_selection(cfg.output_format))
+      return awj::compat::unexpected{message("该格式不支持 HDR 增益图。", "This format does not support HDR gain maps.")};
+    if (auto valid = finalize_config_defaults(cfg, quality_was_set, preset_was_set);
+        !valid) return awj::compat::unexpected{valid.error()};
   }
 
   std::vector<std::filesystem::path> unique_shell_inputs;
+  if (automatic_threads) {
+    cfg.max_jobs = automatic_thread_budget(cfg.cpu_affinity.empty()
+        ? available_processor_count() : static_cast<unsigned>(cfg.cpu_affinity.size()));
+  } else if (explicit_threads) cfg.max_jobs = *explicit_threads;
   if (cfg.output_policy == OutputPolicy::shell) {
-    std::vector<std::wstring> seen_keys;
+    std::vector<std::filesystem::path::string_type> seen_keys;
     unique_shell_inputs.reserve(shell_inputs.size());
     seen_keys.reserve(shell_inputs.size());
     for (const auto& input : shell_inputs) {
       const auto key = config_detail::shell_input_key(input);
-      if (std::ranges::find(seen_keys, key) != seen_keys.end()) {
+      if (awj::compat::ranges::find(seen_keys, key) != seen_keys.end()) {
         continue;
       }
       seen_keys.push_back(key);
@@ -1880,17 +2074,132 @@ std::expected<ParseResult, std::string> parse_arguments_impl(
                      .preset_name = std::move(preset_name),
                      .preset_file = std::move(preset_file),
                      .shell_inputs = std::move(unique_shell_inputs),
-                     .warnings = std::move(warnings)};
+                     .warnings = std::move(warnings),
+                     .automatic_threads = automatic_threads,
+                     .input_was_set = input_was_set};
 }
 
-std::expected<ParseResult, std::string> parse_arguments(
+awj::compat::expected<ParseResult, std::string> parse_arguments(
     const std::vector<std::wstring>& args) {
   return parse_arguments_impl(args, default_app_config(), false);
 }
 
-std::expected<ParseResult, std::string> parse_arguments_with_preset_base(
+awj::compat::expected<ParseResult, std::string> parse_arguments_with_preset_base(
     const std::vector<std::wstring>& args, AppConfig base) {
   return parse_arguments_impl(args, std::move(base), true);
+}
+
+// 传输已经解析的最终配置，不再次加载预设；供 worker 与契约测试共用。
+std::vector<std::wstring> conversion_arguments_from_config(const AppConfig& cfg) {
+  std::vector<std::wstring> args;
+  args.reserve(120);
+  const auto push = [&](std::wstring key, std::wstring value) {
+    args.push_back(std::move(key));
+    args.push_back(std::move(value));
+  };
+  const auto ascii = [](std::string_view text) { return std::wstring{text.begin(), text.end()}; };
+  const auto path_text = [](const std::filesystem::path& path) {
+#ifdef _WIN32
+    return path.native();
+#else
+    return argument_text_from_native(path.native());
+#endif
+  };
+  const auto optional = [&](std::wstring key, const auto& value) {
+    if (value) push(std::move(key), awj::compat::format(L"{}", *value));
+  };
+  push(L"--input", path_text(cfg.input_path));
+  if (!cfg.output_dir.empty()) push(L"--output", path_text(cfg.output_dir));
+  const auto format = cfg.output_format == OutputFormat::png ? L"png"
+      : cfg.output_format == OutputFormat::webp ? L"webp"
+      : cfg.output_format == OutputFormat::jxl ? L"jxl"
+      : cfg.output_format == OutputFormat::jpg ? L"jpg" : L"avif";
+  push(L"--format", format);
+  push(L"--template", cfg.output_template);
+  push(L"--threads", std::to_wstring(cfg.max_jobs));
+  if (!cfg.cpu_affinity.empty()) {
+    std::wstring cpus;
+    for (const auto cpu : cfg.cpu_affinity) {
+      if (!cpus.empty()) cpus += L',';
+      cpus += std::to_wstring(cpu);
+    }
+    push(L"--cpu-affinity", std::move(cpus));
+  }
+  push(L"--memory", cfg.memory_limit_bytes == 0 ? L"auto"
+      : awj::compat::format(L"{}b", cfg.memory_limit_bytes));
+  args.push_back(cfg.unlock_memory_limit ? L"--unlock-memory-limit" : L"--no-unlock-memory-limit");
+  args.push_back(cfg.unlock_max_input_file_bytes ? L"--unlock-max-input-file-bytes"
+                                                : L"--no-unlock-max-input-file-bytes");
+  push(L"--resize", ascii(image_size_mode_name(cfg.image_size_limit.mode)));
+  if (manual_image_size_mode(cfg.image_size_limit.mode)) {
+    optional(L"--width", cfg.image_size_limit.max_width);
+    optional(L"--height", cfg.image_size_limit.max_height);
+    optional(L"--long-edge", cfg.image_size_limit.max_long_edge);
+    optional(L"--short-edge", cfg.image_size_limit.max_short_edge);
+    optional(L"--scale", cfg.image_size_limit.scale_percent);
+  }
+  push(L"--timeout", std::to_wstring(cfg.encode_timeout_minutes));
+  const auto collision = cfg.collision_mode == CollisionMode::skip ? L"skip"
+      : cfg.collision_mode == CollisionMode::suffix_time ? L"time"
+      : cfg.collision_mode == CollisionMode::suffix_random ? L"random"
+      : cfg.collision_mode == CollisionMode::overwrite ? L"overwrite" : L"number";
+  push(L"--collision", collision);
+  push(L"--quality", std::to_wstring(cfg.quality));
+  optional(L"--visual-quality", cfg.visual_quality);
+  args.push_back(cfg.visual_quality_fallback ? L"--visual-quality-fallback"
+                                            : L"--no-visual-quality-fallback");
+  optional(L"--depth", cfg.bit_depth);
+  optional(L"--speed", cfg.speed);
+  args.push_back(cfg.allow_wic_fallback ? L"--allow-wic-fallback" : L"--no-wic-fallback");
+  args.push_back(cfg.experimental_clamped_grid_padding ? L"--experimental-clamped-grid-padding"
+                                                      : L"--no-experimental-clamped-grid-padding");
+  args.push_back(cfg.strip_metadata ? L"--strip" : L"--keep-metadata");
+  args.push_back(cfg.write_log || cfg.write_summary ? L"--log" : L"--no-log");
+  args.push_back(cfg.delete_source ? L"--delete-source" : L"--no-delete-source");
+#ifdef _WIN32
+  if (cfg.preserve_creation_time) args.push_back(L"--preserve-creation-time");
+  if (cfg.preserve_modification_time) args.push_back(L"--preserve-modification-time");
+  if (cfg.preserve_access_time) args.push_back(L"--preserve-access-time");
+#endif
+  args.push_back(cfg.append_png_suffix ? L"--append-png-suffix" : L"--no-append-png-suffix");
+  if (cfg.output_policy == OutputPolicy::shell) args.push_back(L"--shell-convert");
+  args.push_back(cfg.shell_close_on_finish ? L"--close-on-finish" : L"--no-close-on-finish");
+  if (cfg.output_format == OutputFormat::avif) {
+    push(L"--avif-encoder", ascii(avif_encoder_mode_name(cfg.avif_encoder)));
+    push(L"--chroma", ascii(chroma_mode_name(cfg.chroma_mode)));
+    push(L"--alpha", ascii(alpha_mode_policy_name(cfg.alpha_policy)));
+    push(L"--animation-tune", std::wstring{avif_animation_tune_name(cfg.avif_animation_tune)});
+    push(L"--keyframe", std::to_wstring(cfg.avif_animation_keyframe));
+    if (cfg.avif_layers.automatic) args.push_back(L"--avif-progressive");
+    optional(L"--avif-layers", cfg.avif_layers.count);
+    for (int slot = 0; slot < max_avif_layers; ++slot) {
+      const auto& layer = cfg.avif_layers.layers[slot];
+      if (layer.size) push(L"--avif-layer-size", awj::compat::format(L"{}:{}x{}",
+          slot + 1, layer.size->first, layer.size->second));
+      if (layer.scale) push(L"--avif-layer-scale", awj::compat::format(L"{}:{}/{}",
+          slot + 1, layer.scale->first, layer.scale->second));
+      if (layer.quality) push(L"--avif-layer-quality", awj::compat::format(L"{}:{}", slot + 1, *layer.quality));
+      if (layer.alpha_quality) push(L"--avif-layer-alpha-quality", awj::compat::format(L"{}:{}", slot + 1, *layer.alpha_quality));
+    }
+  }
+  if (cfg.output_format == OutputFormat::jxl)
+    args.push_back(cfg.jxl_jpeg_lossless ? L"--jpeg-lossless" : L"--no-jpeg-lossless");
+  if (cfg.output_format == OutputFormat::jpg) {
+    push(L"--chroma", ascii(chroma_mode_name(cfg.chroma_mode)));
+    push(L"--jpg-progressive", std::to_wstring(cfg.jpegli_progressive_level));
+    args.push_back(cfg.jpegli_optimize_huffman ? L"--huffman" : L"--no-huffman");
+  }
+  if (supports_color_selection(cfg.output_format)) {
+    const auto color = cfg.color_representation == ColorRepresentation::automatic
+        ? default_color(cfg.output_format) : cfg.color_representation;
+    push(L"--color", ascii(color_representation_name(color)));
+    push(L"--gainmap", ascii(gain_map_name(cfg.gain_map)));
+  }
+  optional(L"--color-primaries", cfg.color_primaries);
+  optional(L"--transfer-characteristics", cfg.transfer_characteristics);
+  optional(L"--matrix-coefficients", cfg.matrix_coefficients);
+  optional(L"--color-range", cfg.color_range);
+  return args;
 }
 
 }  // namespace awj

@@ -312,7 +312,9 @@ std::expected<void, std::string> validate_manifest_consistency(
 
 // --- 检查调度 ---------------------------------------------------------------
 
-inline constexpr auto automatic_check_interval = std::chrono::hours{24 * 7};
+// 启动时自动检查更新的最短间隔。1.0.15 起由七天缩短为 12 小时：更新发布节奏
+// 比最初设想快，七天会让用户长时间停留在已知有问题的构建上。
+inline constexpr auto automatic_check_interval = std::chrono::hours{12};
 
 enum class CheckTrigger {
   startup,            // 启动时的自动判定
@@ -327,7 +329,8 @@ struct CheckScheduleRequest {
   std::chrono::system_clock::time_point now{};
 };
 
-// 手动检查和切换渠道不受七天限制；启动时没有有效日期就立即检查；否则等满七天。
+// 手动检查和切换渠道不受间隔限制；启动时没有有效日期就立即检查；否则等满
+// automatic_check_interval（12 小时）。
 //
 // 未来时间戳（用户改过系统时钟，或配置被手工编辑）同样触发检查：把它当成
 // 「不可信」比信任它更安全，否则一个被写进 2099 年的时间戳会永久禁用更新。
@@ -391,6 +394,43 @@ PersistenceDecision decide_persistence(const CheckResult& result) noexcept {
       // 失败：不更新时间，不清除已有待更新状态，红点保留。
       return {};
   }
+}
+
+// --- 更新健康检查 -----------------------------------------------------------
+
+// helper 在启动新二进制之前已经重新验证了签名 keyring / manifest、目标版本和
+// AWJ.exe/AWJ.com 成员哈希。新进程的健康握手因此只需要确认 helper 传入的已验证
+// 目标版本确实就是当前 build；AWJ.jsonc 里的 pending_update_version 只是 UI 缓存，
+// 不能反过来否定已经通过认证并成功启动的新二进制。
+struct UpdateHealthHandshakeDecision {
+  bool signal_ready{};
+  bool clear_matching_pending{};
+};
+
+UpdateHealthHandshakeDecision decide_update_health_handshake(
+    std::string_view verified_target_version, std::string_view build_version,
+    std::string_view pending_version) noexcept {
+  if (verified_target_version.empty() ||
+      verified_target_version != build_version) {
+    return {};
+  }
+  return {.signal_ready = true,
+          .clear_matching_pending = pending_version == build_version};
+}
+
+enum class UpdateHealthObservation {
+  event_not_signaled,
+  process_exited_early,
+  ready,
+};
+
+UpdateHealthObservation classify_update_health_observation(
+    bool event_signaled, bool process_alive_after_grace) noexcept {
+  if (!event_signaled) return UpdateHealthObservation::event_not_signaled;
+  if (!process_alive_after_grace) {
+    return UpdateHealthObservation::process_exited_early;
+  }
+  return UpdateHealthObservation::ready;
 }
 
 }  // namespace awj::update

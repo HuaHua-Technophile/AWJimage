@@ -1,94 +1,69 @@
-# AWJ 1.0.4–1.0.9 发版
+# 构建发布包
 
-所有构建、暂存、归档与旧版测试样本必须位于仓库 `build/` 或 `bin/`。不在 `D:/` 根目录创建任何文件。Windows 的 1.0.3 和 1.0.6 测试样本分别只保留在 `bin/old-versions/1.0.3/` 与 `bin/old-versions/1.0.6/`；除非另行指定，不保留其他后续旧版。
+[项目首页](../README.md) · [构建环境](../CONTRIBUTING.md) · [更新安全](update-security.md) · [English](release.en.md)
 
-1.0.4/1.0.5 的冻结发布必须检出 `1.0.4` tag 后使用其随 tag 固化的脚本；不要将 1.0.6 的 keyring/过期策略回写到这两个桥接发布。
+## 候选与正式发布
 
-## 1.0.4 prerelease
+先用带优化的 Windows x64 版本检查实际使用体验，再核对本版中英文发布说明和下载列表。这两项都要由发布负责人明确确认。Linux 与 SDK 的构建验证可提前进行。候选包只供本地审查，正式发布需要同一份干净的源码、匹配版本的标签和完整的验证结果。
 
-1. 在 `codex/awj-1.0.4` 上完成 Windows Release CTest、Studio/CLI smoke，以及普通 WSL Linux Release 构建、CTest、CLI、ELF 和归档检查。不要在 WSL 或虚拟机执行自动更新端到端测试。
-2. 直接合并到 `master`，从干净的 1.0.4 提交打 `1.0.4` tag；Windows 和 Linux 二进制必须来自该 tag 的锁定依赖。
-3. 用仓库外 Ed25519 seed 编译签名工具和客户端公钥，然后只运行一次打包脚本，生成、测试归档和待发布的签名 manifest：
+更新版本时同步检查 `VERSION`、应用和 SDK 的 `vcpkg.json`、`cmake/codec-dependencies.json`，并在两份更新日志顶部写入同版本、同日期的条目。应用内更新日志和签名清单会读取这些条目。
 
-   ```powershell
-   .\scripts\package-release.ps1 `
-     -WindowsExePath .\bin\x64\Release\AWJ.exe `
-     -WindowsComPath .\bin\x64\Release\AWJ.com `
-     -LinuxBinaryPath .\bin\x64\Release\AWJ `
-     -ArchiveManifestSequence 1 `
-     -PublishedAtUtc 'YYYY-MM-DDTHH:MM:SSZ' `
-     -UpdatePublicKeyHex $env:AWJ_UPDATE_PUBLIC_KEY_HEX `
-     -UpdateSigningSeedFile $env:AWJ_UPDATE_SIGNING_SEED_FILE
-   ```
+## 版本目录约定
 
-   该步骤仅写入 `build/release/1.0.4/`，执行 `7z t`、全新解压、逐文件 SHA-256 和 Windows CLI `--help`。归档包含二进制、校验文件、`LICENSE`、`THIRD_PARTY_NOTICES.txt`、`THIRD_PARTY_LICENSES/` 和 `BUILD_INFO.txt`。Linux `AWJ --help` 与 `readelf -d` 在 WSL 普通验证中执行。
-4. 先创建 draft prerelease，再只上传该次打包产生的 `build/release/1.0.4/assets/AWJ_Win.7z` 与 `AWJ_Linux.7z`；确认资产完整后发布。Immutable Release 发布后不能改动资产或 tag。先核对公开下载、大小、哈希和 Release prerelease 状态；不要为签 manifest 再运行一次打包，以免归档成员时间变化导致哈希失配。
-5. 资产可下载后，只提交步骤 3 已生成的 v2 manifest：
+- 新版本只投放到 `bin/<VERSION>/`，按 `Windows/`、`Linux/` 放置扁平平台包，并附 `AWJ_Win.7z`、`AWJ_Linux.7z` 和 `SHA256SUMS`。
+- `bin/x64/` 由用户手动管理。发行、验证和清理工具都必须拒绝把它作为写入、移动或删除目标。
+- 构建／测试中间产物在项目 `build/` 的独立工作目录，通过 `AWJ_RUNTIME_OUTPUT_ROOT` 显式隔离。已有有效编译缓存和依赖可以复用，不要求每次冷构建。
+- 平台归档只收固定成员。Windows 为 `AWJ.exe`、`AWJ.com`、`LICENSE`、`NOTICE.txt`；Linux 为 `AWJ`、`LICENSE`、`NOTICE.txt`。本地验证、用户数据备份和签名工具不进入归档。
 
-   ```powershell
-   git add update-manifest-v2.json update-manifest-v2.json.sig
-   git commit -m 'release: add 1.0.4 archive update manifest'
-   git push origin master
-   ```
+## 本地候选
 
-   `update-manifest-v2.json` 单独维护 sequence，只含归档资产。每个成员都绑定归档 URL、大小和 SHA-256；客户端不回退到裸资产。
+1. Windows 使用 `release.ps1 -LocalCandidate -SkipUpdateManifest`，可指定本项目内的独立 build、runtime、vcpkg installed 和源缓存路径。脚本记录源码指纹，并在编译前后核对源码未变化。
+   1.4.0 起，Windows 的 Skia 依赖也使用静态 MSVC CRT。从源码构建 Skia 时使用 LLVM 和 Windows SDK。如果 Windows 路径长度限制影响构建，可用上游支持的 SKIA_SOURCE_DIR 指向已同步依赖的短路径。AWJ 主程序仍由 MSVC 构建。
+2. Linux 必须在原生文件系统编译和打包。现有 WSL 工作区可就地增量修复，稳定后统一源码差异；不通过 Windows 共享路径或 `/mnt` 编译。
+3. Linux 打包器使用 `--local-candidate --build-directory <原生构建目录>`，保持原有 Clang 23／libc++／Release／IPO／x86-64-v3，再做一次增量构建并绑定二进制 SHA256 与前后源码指纹。记录真实 HEAD 与 dirty 状态；旧 `--candidate-head` 仍要求干净源码，不将其误用作 dirty 工作区许可。
+4. Windows 审查候选可以先单独交付，不要求为用户审查提前构建 Linux。组装完整跨平台候选时，两平台必须具有相同源码指纹、正确版本和有效 patch 锁；完成对应的两平台测试、HDR 数学、ISO 协议、采样、原生 UI 和原始 JXR 验收后，使用 `scripts/package-release.ps1 -LocalCandidate -VerificationReportPath <验收报告>` 验证报告及两平台构建证据，再创建全新 staging。
+5. 校验版本、许可、成员白名单、归档往返 SHA256、Linux 可执行位和运行自检，通过后投放 `bin/<VERSION>/`。拒绝先删除输入或覆盖未知的已存在版本目录。
+6. 对投放后的真实产物完成自动化验收，保存 `verification/acceptance.json`。未通过时保留旧版本，不把构建或压缩退出成功当作全部验收。
 
-## 1.0.5 bridge prerelease
+本地候选不推送、不自动打 tag、不公开发布，不签或改写正式更新清单。源码指纹算法为 `sha256/git-normalized-source-v1`，只覆盖源码白名单，不读取或哈希私钥、运行配置、bin/build 或本地素材。
 
-从 1.0.4 的锁定源码创建 1.0.5，只改版本、更新日志和发布说明。完成同一组构建和归档验证后，发布四个自定义资产：`AWJ_Win.7z`、`AWJ_Linux.7z`、`AWJ.exe`、`AWJ.com`。Release 正文必须明确：功能与 1.0.4 相同，仅用于 1.0.3 自动更新桥接测试；普通用户应下载 1.0.4。
+## 旧版本与无效缓存
 
-在上传 1.0.5 的 Immutable Release 前，使用 `-BridgeRelease` 只运行一次打包脚本以同时生成资产和 v1 manifest；先创建 draft、上传同一次生成的四个资产、确认完整后发布，资产公开可下载时仅提交已生成的 v1 manifest：
+每次新版本验收后，先生成项目限定的清理清单，再备份旧版本用户配置、预设和防回放状态，逐文件校验。备份按来源版本分开，不自动激活或合并旧安全状态，不降低 sequence／revocation floor。
 
-```powershell
-.\scripts\package-release.ps1 `
-  -WindowsExePath .\bin\x64\Release\AWJ.exe `
-  -WindowsComPath .\bin\x64\Release\AWJ.com `
-  -LinuxBinaryPath .\bin\x64\Release\AWJ `
-  -BridgeRelease `
-  -LegacyManifestSequence 8 `
-  -PublishedAtUtc 'YYYY-MM-DDTHH:MM:SSZ' `
-  -UpdatePublicKeyHex $env:AWJ_UPDATE_PUBLIC_KEY_HEX `
-  -UpdateSigningSeedFile $env:AWJ_UPDATE_SIGNING_SEED_FILE
-```
+只将可确认属于本项目、可重建、无当前引用的缓存列为候选。根目录、`bin/x64/`、仓库外路径、链接越界、活跃进程引用、dirty 工作副本、有效工具链／依赖、原始 artwork、样本及未知素材均受保护。文件夹名字含旧版本不等于缓存失效。
 
-它不会把 1.0.5 添加为 v2 候选。Windows 本机从 `bin/old-versions/1.0.3/` 的隔离副本执行 1.0.3→1.0.5 下载、校验、安装、健康检查和回滚测试；通过后停止。1.0.6 已获得单独授权，按下节执行，仍不在 VM 或 WSL 中执行更新端到端测试。
+删除动作与清单／备份分离。实际清理必须同时通过路径和归属重检，并获得执行环境允许。权限拦截时只生成清单与备份，报告未删除项目，不能绕过或声称清理成功。
 
-## 1.0.6 security prerelease
+## 正式发布
 
-1. 先完成 1.0.4/1.0.5 冻结资产、公开下载和本机桥接测试；1.0.6 不得改写两者 tag 或资产。
-2. seed 固定保存在仓库外 `C:\Users\ROG\Documents\AWJimage-secrets\update-ed25519-seed.hex`。不要读取、打印、提交或复制 seed；legacy、recovery root 和 release seed 都要有独立离线加密备份。
-3. 用两把 root 签名 `update-keyring-v1.json`，确认 `sequence` 严格递增、`expires_at` 不超过 180 天，并在公开更新 manifest 之前提交其 `.sig`。详见 [自动更新签名与密钥轮换](update-security.md)。
-4. 从干净的 1.0.6 tag 先在原生 Linux 工作树生成 Linux 归档；不得在 `/mnt/...` 编译或打包 Linux 资产：
+正式 Windows／Linux 从同一干净源码提交构建，保留 AVX2／x86-64-v3、IPO/LTO、既定运行库和完整许可证。Linux 正式包要求匹配版本 tag；本地候选不能通过 `SkipManifests` 混入正式入口。
 
-   ```bash
-   bash scripts/package-linux-release.sh \
-     --binary bin/x64/Release/AWJ \
-     --output-dir build/release-linux/1.0.6
-   ```
+正式 `scripts/package-release.ps1` 仍需渠道、递增 manifest sequence、受信密钥环、发布委派 key ID、公钥、仓库外 seed 与到期时间。最终源码稳定并完成相应验证后，先按用户授权创建精确本地版本 tag，供 SDK 与对应源码门禁绑定；tag 不因后续元数据提交而移动。验证签名及本地归档后，才由另行明确授权的发布步骤推送 tag／创建 GitHub Release；上传后以本地最终产物哈希与已认证的平台附件清单、大小、状态及可用摘要核对，不下载已上传附件或匿名流式读取附件作验证，未执行的下载或匿名可访问性检查保持未执行。最后提交与实际资产匹配的更新清单及签名。
 
-   该脚本会 `7z t`、全新解压、核对全部文件哈希并启动解压后的 `AWJ --help`，因此可执行位是发布门槛。再在 Windows 端只运行一次 `scripts/package-release.ps1`，传入原生目录的 `-LinuxPackagePath` 和 `-LinuxArchivePath`（例如 `\\wsl.localhost\<发行版>\home\...`），以及 `-ManifestKeyId`、`-ManifestExpiresAtUtc`、匹配的 release 公钥/seed 和旧 manifest 公钥（如不同）。Windows 脚本生成 `AWJ_Win.7z`，重新解压并逐文件复核原生 `AWJ_Linux.7z`，再生成待发布的签名 v2 manifest。v1 仍只保留给 1.0.5 桥接。上传该次生成的资产；公开下载验证后只提交已生成的 manifest，绝不为签 manifest 重跑打包。脚本会拒绝未撤销 keyring key 以外的签名者。
-5. GitHub Immutable Releases 已启用。必须先创建 draft、上传并核对完整资产后才发布；发布后核对 tag、prerelease、资产名、大小和哈希。不可用“上传后修正”替代发布前验证。
+Windows 应用与 SDK 均使用真正的 MSVC `cl.exe`，不以 clang-cl 或 MSVC ABI 兼容替代。应用入口 `release.ps1 -Generator Ninja -BuildTests -SkipUpdateManifest` 自动定位 MSVC；默认 VS 2026 生成器同样保留。SDK 使用 `scripts/build-sdk.ps1`。两者启用完整 Release 优化、`/GL` 和最终 `/LTCG`；应用保持 AVX2，SDK 保留 x64 部署基线。更换编译器须隔离旧 Clang 的 BMI/对象/构建树；只复用身份和编译条件匹配的源码及依赖。正式入口继续要求干净 tag、静态运行库与实际 MSVC/优化证据。
 
-## 1.0.7 归档自动更新测试 prerelease
+### SDK 与对应源码（1.3.0 起）
 
-1. 从锁定的 1.0.6 源码创建 1.0.7，只改版本、更新日志和发布说明；功能代码与 1.0.6 必须一致。
-2. 从干净的 1.0.7 tag 在 Windows 构建 Windows 资产、在原生 Linux 工作树构建和打包 Linux 资产；不得在 `/mnt/...` 跨系统编译或打包。
-3. 以严格递增的 v2 sequence 发布且只上传 `AWJ_Win.7z`、`AWJ_Linux.7z`，公开下载、哈希和签名验证后只提交该次生成的 v2 manifest。不要上传裸 `AWJ.exe` 或 `AWJ.com`。
-4. Release 正文必须明确：功能与 1.0.6 相同，仅用于 1.0.6→1.0.7 自动更新测试；普通用户继续下载 1.0.6。需要本机测试时只从 `bin/old-versions/1.0.6/` 的隔离副本执行，不在 VM 或 WSL 中执行更新端到端测试。
+- 1.3.1 起使用严格独立 profile：Windows SDK 为 `windows-x64-msvc`，Linux 为 `linux-x64-clang23`，HMOS 为 `hmos-arm64-api26-clang23`。各平台在原生 host 运行 `scripts/package-sdk-release.cmake`，显式提供 `TARGET_PROFILE`，并传入 `WORK_ROOT`、`INSTALL_DIRECTORY`、全新的 `OUTPUT_DIRECTORY` 和实际 `BUILD_EVIDENCE`；Windows/Linux 另传真实 CTest `TEST_REPORT`，1.3.5 起的 HMOS 按下述跨构建契约传递实际构建与链接输入。Windows 的 `MSVC_DIRECTORY` 指定可信 cl.exe/link.exe 目录；`LLVM_DIRECTORY` 在 Windows 只提供 LLVM23 二进制检查工具，在 Linux/HMOS 同时提供 Clang23 编译器。当前入口不再接收旧 Clang21 profile 或逐版本 HMOS 预览；复现历史发行请使用对应版本 tag。
+- 构建记录必须绑定同一干净 tag 的提交、源码指纹、真实编译器与有效配置、完整 native codecs、实际库及对应报告摘要。Windows/Linux 在归档回解位置核对 C 导出，真实构建并运行 C99/C++11/C++17 消费者和迁移后的 `awj-stream`，真实 JUnit 的失败/跳过/缺项均拒绝；HMOS 按明确的跨构建验收层核对链接，不以桌面运行记录替代。
+- `scripts/package-source-release.ps1 -OutputDirectory <本项目build下的新目录>` 从正式提交生成对应源码归档，并校验版本及 SDK、构建脚本和许可成员。
+- 将 SDK 与源码的 `asset-evidence.json` 一起传入正式应用打包器的 `-AdditionalAssetEvidencePaths`。1.3.0 固定双平台 SDK 与源码三个角色；1.3.1 起固定 Windows/Linux/HMOS 三份 SDK 与源码四个角色，未知、重复、缺失及大小写变体均拒绝。统一生成七项资产、SHA256SUMS 与 acceptance.json，应用更新包的成员白名单不变。
 
-## 1.0.9 更新器/发行包修复 prerelease
+- 版本目录已有候选且路径被其他任务引用时，可显式传 `-PreserveVersionCandidates`：只向版本根投放全新正式成员，任何同名目标均拒绝，保留既有候选原路径；不删除、迁移或覆盖候选。
 
-1. Windows 公共发行归档 `AWJ_Win.7z` 的结构从 1.0.9 起固定且必须精确为以下四个顶层文件，不允许任何子目录或额外成员：
+#### HMOS 长期跨构建发行（1.3.5 起）
 
-   ```text
-   AWJ.exe
-   AWJ.com
-   LICENSE
-   NOTICE.txt
-   ```
+HMOS 使用 `hmos-arm64-api26-clang23` 交叉构建，状态为 `cross-build`。Windows 和 Linux 保留 `target-verified`，需要实际执行验证。
 
-   `NOTICE.txt` 合并构建信息、`THIRD_PARTY_NOTICES.txt` 的第三方 notices，以及 `licenses/` 下发行所需的完整第三方许可证文本。包内不再放置 `.sha256`、`BUILD_INFO.txt`、`THIRD_PARTY_NOTICES.txt` 或 `THIRD_PARTY_LICENSES/`；归档本身及每个成员的大小和 SHA-256 仍由签名 v2 manifest 绑定，因此不依赖包内 checksum sidecar。
-2. `AWJ_Linux.7z` 同步固定为扁平的 `AWJ`、`LICENSE`、`NOTICE.txt` 三文件结构。`scripts/package-linux-release.sh` 和 `scripts/package-release.ps1` 都必须先精确校验成员集合，再执行 7z 完整性、全新解压、逐文件哈希和 smoke test。
-3. 为兼容 1.0.4–1.0.8 旧归档，更新器允许并跳过“由签名文件路径必然隐含”的安全目录 entry；目录本身不加入 manifest。任何额外目录、路径穿越、链接、特殊成员、重复/大小写冲突成员或未签名文件仍 fail-closed。
-4. 1.0.9 必须从干净的 `1.0.9` tag 构建 Windows 与原生 Linux 资产，使用严格递增的 v2 sequence 和仓库外 release seed 签名；GitHub Release 只上传 `AWJ_Win.7z` 与 `AWJ_Linux.7z` 并标记 prerelease。公开下载验证后再提交该次已经生成的 `update-manifest-v2.json` 与签名，不为重新签名而重跑打包。
-5. Windows 本机从 `bin/old-versions/1.0.6/` 的隔离副本执行 1.0.6→1.0.9 更新端到端验证；同时保留目录 entry 单元回归，确保旧 1.0.8 归档的结构不会再次触发误判。
+- 保留干净精确 tag、真实 Clang23/Native26、有效 Release/IPO 配置、原静态运行库、完整五编码器、七个实际目标可执行程序和三个归档回解消费者的交叉链接、精确 C 导出、完整许可、成员白名单及归档往返摘要。
+- 新 HMOS 角色保持 `sdk:hmos-arm64-api26`，回执使用 `mode=formal`、`status=cross-linked`、`validation_tier=cross-build`；目标执行和 loader 均明确为 `not-run`。`passed` 的构建/链接/归档检查不表示设备运行通过。
+- 真实构建入口产生 `hmos-build.json`，归档回解的三个消费者链接产生 `hmos-cross-link-consumers.json`。SDK-BUILD 与外部回执绑定两份普通附件、同一源码/库及其摘要；最终归档再次回解验证，不重写旧报告迁就输出。
+- 包内 `VALIDATION.txt` 中英说明验收范围。该路径不要求或接收伪装成目标运行通过的 JUnit、runner 或 loader 报告；不得用 host 结果冒充 HMOS。源、目标配置、Native/resource 输入和编译/链接过程仍须真实、可追溯。
+- 资产文件名、三个 SDK 与对应源码四角色、公开七项资产，以及签名、有效期、sequence、防回放和上传后非下载核验规则保持不变。
+
+### main 与旧版更新入口
+
+开发主线为 `main`，历史版本通过 tag 保留。已取消 `master` 兼容入口，不再维护双分支同步；后续更新元数据沿当前主线与既有签名发布流程管理。
+
+签名和轮换见 [更新安全](update-security.md)。候选不得写入正式清单，不静默轮换信任根；1.0.12 及更早版本需手动升级。

@@ -1,4 +1,6 @@
 module;
+#include "../compat/stdlib_compat.h"
+#include "../core/hdr_cost.h"
 
 #include <algorithm>
 #include <atomic>
@@ -7,14 +9,12 @@ module;
 #include <cstdint>
 #include <cmath>
 #include <cstring>
-#include <expected>
 #include <filesystem>
-#include <format>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -31,6 +31,9 @@ module;
 export module awj.native_backend;
 
 import awj.avif_aom_codec;
+import awj.animation;
+import awj.gain_map;
+import awj.animation_decoder;
 import awj.avif_registry;
 import awj.codec;
 import awj.config;
@@ -40,15 +43,17 @@ import awj.decoder_registry;
 import awj.encoding_defaults;
 import awj.hdr_tonemap;
 import awj.image;
+import awj.pixel_conversion;
 #if AWJ_HAS_JPEGLI
 import awj.jpegli_codec;
+import awj.jpeg_hdr_codec;
 #endif
 import awj.jxl_codec;
 import awj.large_image_plan;
 import awj.native_visual_search;
 import awj.png_codec;
 import awj.resource_planner;
-import awj.svtav1hdr_codec;
+import awj.image_memory_plan;
 import awj.visual_quality;
 import awj.webp_codec;
 
@@ -62,12 +67,33 @@ double elapsed_seconds(Clock::time_point started) {
   return std::chrono::duration<double>(Clock::now() - started).count();
 }
 
+// 同步且不重叠的阶段区间；错误/取消时也在作用域退出记录已发生的工作。
+// 可选嵌套计数器用于扣除动画编码外层墙钟内发生的 reader 工作。
+class ScopedStageTimer {
+ public:
+  explicit ScopedStageTimer(double& seconds, const double* nested_seconds = nullptr) noexcept
+      : seconds_{seconds}, nested_seconds_{nested_seconds},
+        nested_started_{nested_seconds ? *nested_seconds : 0.0}, started_{Clock::now()} {}
+  ScopedStageTimer(const ScopedStageTimer&) = delete;
+  ScopedStageTimer& operator=(const ScopedStageTimer&) = delete;
+  ~ScopedStageTimer() noexcept {
+    const auto nested = nested_seconds_ ? std::max(0.0, *nested_seconds_ - nested_started_) : 0.0;
+    seconds_ = std::max(0.0, seconds_) + std::max(0.0, elapsed_seconds(started_) - nested);
+  }
+
+ private:
+  double& seconds_;
+  const double* nested_seconds_;
+  double nested_started_;
+  Clock::time_point started_;
+};
+
 std::string format_timing_seconds(double seconds) {
-  return seconds >= 0.0 ? std::format("{:.3f}", seconds) : std::string{""};
+  return seconds >= 0.0 ? awj::compat::format("{:.3f}", seconds) : std::string{""};
 }
 
 std::string format_timing_share(double part, double total) {
-  return part >= 0.0 && total > 0.0 ? std::format("{:.1f}", part * 100.0 / total) : std::string{""};
+  return part >= 0.0 && total > 0.0 ? awj::compat::format("{:.1f}", part * 100.0 / total) : std::string{""};
 }
 
 template <class Function>
@@ -83,6 +109,9 @@ void merge_stage_timing(NativeEncodeResult& native, const EncodeResult& result) 
   if (result.decode_seconds >= 0.0) {
     timing.decode_seconds = result.decode_seconds;
   }
+  // 用户几何计时只由 backend 管理；未观察到的尝试必须清除复用/内部编码结果的旧值。
+  timing.resize_seconds = result.resize_seconds;
+  timing.resize_workers = result.resize_seconds >= 0.0 ? result.resize_workers : 0;
   if (result.prepare_seconds >= 0.0) {
     timing.prepare_seconds = result.prepare_seconds;
   }
@@ -100,8 +129,9 @@ class UnsupportedDecoder final : public ImageDecoder {
 
   [[nodiscard]] std::string_view id() const noexcept override { return id_; }
   [[nodiscard]] bool can_decode(const fs::path&) const override { return false; }
-  std::expected<ImageDecodeResult, std::string> decode(const fs::path&) const override {
-    return std::unexpected{std::format("native backend 当前不支持该输入解码器: {}", id_)};
+  awj::compat::expected<ImageDecodeResult, std::string> decode(const fs::path&) const override {
+    return awj::compat::unexpected{awj::message_format("native backend 当前不支持该输入解码器: {}",
+        "Unsupported input decoder {}", id_)};
   }
 
  private:
@@ -114,10 +144,10 @@ std::unique_ptr<ImageDecoder> decoder_for_output_format(OutputFormat format, int
     case OutputFormat::png:
       return std::make_unique<PngImageDecoder>();
     case OutputFormat::webp:
-      return std::make_unique<WebPImageDecoder>();
+      return std::make_unique<WebPImageDecoder>(clamped_decode_threads);
     case OutputFormat::jxl:
       return std::make_unique<JXLImageDecoder>(clamped_decode_threads);
-    case OutputFormat::jpgli:
+    case OutputFormat::jpg:
 #if AWJ_HAS_JPEGLI
       return std::make_unique<JpegliImageDecoder>();
 #else
@@ -139,7 +169,7 @@ std::unique_ptr<ImageEncoder> encoder_for_output_format(OutputFormat format,
       return std::make_unique<WebPImageEncoder>();
     case OutputFormat::jxl:
       return std::make_unique<JXLImageEncoder>();
-    case OutputFormat::jpgli:
+    case OutputFormat::jpg:
 #if AWJ_HAS_JPEGLI
       return std::make_unique<JpegliImageEncoder>();
 #else
@@ -238,14 +268,15 @@ struct SourceFileTimes {
   FILETIME access{};
 };
 
-std::expected<SourceFileTimes, std::string> capture_source_file_times(
+awj::compat::expected<SourceFileTimes, std::string> capture_source_file_times(
     const fs::path& path) {
   const HANDLE raw_file = CreateFileW(
       path.c_str(), FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (raw_file == INVALID_HANDLE_VALUE) {
-    return std::unexpected{std::format("无法读取源文件时间 {}: {}",
+    return awj::compat::unexpected{awj::message_format("无法读取源文件时间 {}: {}",
+        "Could not read timestamps from {}: {}",
                                        display_path_for_user(path),
                                        win32_error_message(GetLastError()))};
   }
@@ -253,14 +284,15 @@ std::expected<SourceFileTimes, std::string> capture_source_file_times(
   SourceFileTimes times{};
   if (!GetFileTime(file.get(), &times.creation, &times.access,
                    &times.modification)) {
-    return std::unexpected{std::format("无法读取源文件时间 {}: {}",
+    return awj::compat::unexpected{awj::message_format("无法读取源文件时间 {}: {}",
+        "Could not read timestamps from {}: {}",
                                        display_path_for_user(path),
                                        win32_error_message(GetLastError()))};
   }
   return times;
 }
 
-std::expected<void, std::string> apply_source_file_times(
+awj::compat::expected<void, std::string> apply_source_file_times(
     const fs::path& path, const SourceFileTimes& source,
     bool preserve_creation, bool preserve_modification, bool preserve_access) {
   const HANDLE raw_file = CreateFileW(
@@ -268,7 +300,8 @@ std::expected<void, std::string> apply_source_file_times(
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (raw_file == INVALID_HANDLE_VALUE) {
-    return std::unexpected{std::format("无法写入输出文件时间 {}: {}",
+    return awj::compat::unexpected{awj::message_format("无法写入输出文件时间 {}: {}",
+        "Could not set output timestamps on {}: {}",
                                        display_path_for_user(path),
                                        win32_error_message(GetLastError()))};
   }
@@ -276,7 +309,8 @@ std::expected<void, std::string> apply_source_file_times(
   if (!SetFileTime(file.get(), preserve_creation ? &source.creation : nullptr,
                    preserve_access ? &source.access : nullptr,
                    preserve_modification ? &source.modification : nullptr)) {
-    return std::unexpected{std::format("无法写入输出文件时间 {}: {}",
+    return awj::compat::unexpected{awj::message_format("无法写入输出文件时间 {}: {}",
+        "Could not set output timestamps on {}: {}",
                                        display_path_for_user(path),
                                        win32_error_message(GetLastError()))};
   }
@@ -284,13 +318,14 @@ std::expected<void, std::string> apply_source_file_times(
 }
 #endif
 
-std::expected<void, std::string> clear_transient_file_attributes(const fs::path& path,
+awj::compat::expected<void, std::string> clear_transient_file_attributes(const fs::path& path,
                                                                  std::string_view label) {
 #ifdef _WIN32
   const DWORD attributes = GetFileAttributesW(path.c_str());
   if (attributes == INVALID_FILE_ATTRIBUTES) {
     const auto error = GetLastError();
-    return std::unexpected{std::format("无法读取{}属性 {}: {}",
+    return awj::compat::unexpected{awj::message_format("无法读取{}属性 {}: {}",
+        "Could not read {} attributes for {}: {}",
                                        label,
                                        display_path_for_user(path),
                                        win32_error_message(error))};
@@ -305,7 +340,8 @@ std::expected<void, std::string> clear_transient_file_attributes(const fs::path&
   }
   if (!SetFileAttributesW(path.c_str(), normalized_attributes)) {
     const auto error = GetLastError();
-    return std::unexpected{std::format("无法更新{}属性 {}: {}",
+    return awj::compat::unexpected{awj::message_format("无法更新{}属性 {}: {}",
+        "Could not update {} attributes for {}: {}",
                                        label,
                                        display_path_for_user(path),
                                        win32_error_message(error))};
@@ -330,11 +366,12 @@ bool output_temp_name_collision(int error) noexcept {
 #endif
 }
 
-std::expected<void, TempOutputWriteFailure> write_file_bytes_exclusive(const fs::path& path,
+awj::compat::expected<void, TempOutputWriteFailure> write_file_bytes_exclusive(const fs::path& path,
                                                                          std::span<const std::byte> bytes) {
   if (bytes.size() > encoding_defaults::effective_max_input_file_bytes()) {
-    return std::unexpected{TempOutputWriteFailure{
-        .message = std::format("临时输出文件内容超过当前运行时上限: {}",
+    return awj::compat::unexpected{TempOutputWriteFailure{
+        .message = awj::message_format("临时输出文件内容超过当前运行时上限: {}",
+        "Temporary output exceeds the runtime limit: {}",
                                display_path_for_user(path))}};
   }
 #ifdef _WIN32
@@ -343,8 +380,9 @@ std::expected<void, TempOutputWriteFailure> write_file_bytes_exclusive(const fs:
                                    nullptr);
   if (raw_file == INVALID_HANDLE_VALUE) {
     const auto error = GetLastError();
-    return std::unexpected{TempOutputWriteFailure{
-        .message = std::format("无法创建临时输出文件 {}: {}",
+    return awj::compat::unexpected{TempOutputWriteFailure{
+        .message = awj::message_format("无法创建临时输出文件 {}: {}",
+        "Could not create temporary file {}: {}",
                                display_path_for_user(path),
                                win32_error_message(error)),
         .create_error = static_cast<int>(error)}};
@@ -353,8 +391,9 @@ std::expected<void, TempOutputWriteFailure> write_file_bytes_exclusive(const fs:
   const int raw_file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
   if (raw_file < 0) {
     const int error = errno;
-    return std::unexpected{TempOutputWriteFailure{
-        .message = std::format("无法创建临时输出文件 {}: {}",
+    return awj::compat::unexpected{TempOutputWriteFailure{
+        .message = awj::message_format("无法创建临时输出文件 {}: {}",
+        "Could not create temporary file {}: {}",
                                display_path_for_user(path),
                                posix_error_message(error)),
         .create_error = error}};
@@ -371,8 +410,9 @@ std::expected<void, TempOutputWriteFailure> write_file_bytes_exclusive(const fs:
         std::min<std::size_t>(remaining, std::numeric_limits<DWORD>::max()));
     DWORD written = 0;
     if (!WriteFile(file.get(), cursor, chunk, &written, nullptr)) {
-      return std::unexpected{TempOutputWriteFailure{
-          .message = std::format("写入临时输出文件失败 {}: {}",
+      return awj::compat::unexpected{TempOutputWriteFailure{
+          .message = awj::message_format("写入临时输出文件失败 {}: {}",
+        "Could not write temporary file {}: {}",
                                  display_path_for_user(path),
                                  win32_error_message(GetLastError()))}};
     }
@@ -382,44 +422,50 @@ std::expected<void, TempOutputWriteFailure> write_file_bytes_exclusive(const fs:
       if (errno == EINTR) {
         continue;
       }
-      return std::unexpected{TempOutputWriteFailure{
-          .message = std::format("写入临时输出文件失败 {}: {}",
+      return awj::compat::unexpected{TempOutputWriteFailure{
+          .message = awj::message_format("写入临时输出文件失败 {}: {}",
+        "Could not write temporary file {}: {}",
                                  display_path_for_user(path),
                                  posix_error_message(errno))}};
     }
 #endif
     if (written == 0) {
-      return std::unexpected{TempOutputWriteFailure{
-          .message = std::format("写入临时输出文件失败 {}", display_path_for_user(path))}};
+      return awj::compat::unexpected{TempOutputWriteFailure{
+          .message = awj::message_format("写入临时输出文件失败 {}",
+        "Could not write temporary file {}", display_path_for_user(path))}};
     }
     cursor += written;
     remaining -= static_cast<std::size_t>(written);
   }
 #ifdef _WIN32
   if (!FlushFileBuffers(file.get())) {
-    return std::unexpected{TempOutputWriteFailure{
-        .message = std::format("刷新临时输出文件失败 {}: {}",
+    return awj::compat::unexpected{TempOutputWriteFailure{
+        .message = awj::message_format("刷新临时输出文件失败 {}: {}",
+        "Could not flush temporary file {}: {}",
                                display_path_for_user(path),
                                win32_error_message(GetLastError()))}};
   }
   const HANDLE file_handle = file.get();
   if (!CloseHandle(file_handle)) {
-    return std::unexpected{TempOutputWriteFailure{
-        .message = std::format("关闭临时输出文件失败 {}: {}",
+    return awj::compat::unexpected{TempOutputWriteFailure{
+        .message = awj::message_format("关闭临时输出文件失败 {}: {}",
+        "Could not close temporary file {}: {}",
                                display_path_for_user(path),
                                win32_error_message(GetLastError()))}};
   }
 #else
   const int file_handle = file.get();
   if (::fsync(file_handle) != 0) {
-    return std::unexpected{TempOutputWriteFailure{
-        .message = std::format("刷新临时输出文件失败 {}: {}",
+    return awj::compat::unexpected{TempOutputWriteFailure{
+        .message = awj::message_format("刷新临时输出文件失败 {}: {}",
+        "Could not flush temporary file {}: {}",
                                display_path_for_user(path),
                                posix_error_message(errno))}};
   }
   if (::close(file_handle) != 0) {
-    return std::unexpected{TempOutputWriteFailure{
-        .message = std::format("关闭临时输出文件失败 {}: {}",
+    return awj::compat::unexpected{TempOutputWriteFailure{
+        .message = awj::message_format("关闭临时输出文件失败 {}: {}",
+        "Could not close temporary file {}: {}",
                                display_path_for_user(path),
                                posix_error_message(errno))}};
   }
@@ -429,38 +475,34 @@ std::expected<void, TempOutputWriteFailure> write_file_bytes_exclusive(const fs:
   return {};
 }
 
-std::expected<void, std::string> commit_temp_output(const fs::path& temp_path,
+awj::compat::expected<void, std::string> commit_temp_output(const fs::path& temp_path,
                                                     const fs::path& path,
                                                     bool replace_existing) {
-#ifdef _WIN32
-  const DWORD move_flags = replace_existing
-                               ? MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-                               : MOVEFILE_WRITE_THROUGH;
-  if (!MoveFileExW(temp_path.c_str(), path.c_str(), move_flags)) {
-    const auto error = GetLastError();
-    if (!replace_existing && output_temp_name_collision(static_cast<int>(error))) {
-      return std::unexpected{std::format("输出路径已存在，未覆盖 {}", display_path_for_user(path))};
-    }
-    return std::unexpected{std::format("替换输出文件失败 {}: {}", display_path_for_user(path),
-                                       win32_error_message(error))};
-  }
-#else
-  if (replace_existing) {
-    if (::rename(temp_path.c_str(), path.c_str()) != 0) {
-      return std::unexpected{std::format("替换输出文件失败 {}: {}", display_path_for_user(path),
-                                         posix_error_message(errno))};
+  if (!replace_existing) {
+    if (const auto published = core_detail::publish_file_noreplace(temp_path, path); published) {
+      if (published == std::errc::file_exists)
+        return awj::compat::unexpected{awj::message_format("输出路径已存在，未覆盖 {}",
+        "Output exists and was left intact: {}", display_path_for_user(path))};
+      return awj::compat::unexpected{awj::message_format("替换输出文件失败 {}: {}",
+        "Could not replace output {}: {}",
+          display_path_for_user(path), published.message())};
     }
   } else {
-    if (::link(temp_path.c_str(), path.c_str()) != 0) {
-      const int error = errno;
-      if (error == EEXIST) {
-        return std::unexpected{std::format("输出路径已存在，未覆盖 {}", display_path_for_user(path))};
-      }
-      return std::unexpected{std::format("替换输出文件失败 {}: {}", display_path_for_user(path),
-                                         posix_error_message(error))};
+#ifdef _WIN32
+    if (!MoveFileExW(temp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      return awj::compat::unexpected{awj::message_format("替换输出文件失败 {}: {}",
+        "Could not replace output {}: {}",
+          display_path_for_user(path), win32_error_message(GetLastError()))};
     }
-    (void)::unlink(temp_path.c_str());
+#else
+    if (::rename(temp_path.c_str(), path.c_str()) != 0) {
+      return awj::compat::unexpected{awj::message_format("替换输出文件失败 {}: {}",
+        "Could not replace output {}: {}", display_path_for_user(path),
+          posix_error_message(errno))};
+    }
+#endif
   }
+#ifndef _WIN32
   const auto parent = path.parent_path();
   if (!parent.empty()) {
     const int dir = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -537,6 +579,8 @@ PixelFormat jpeg_pixel_format_from_sampling(std::uint8_t component_count,
 }
 
 struct JpegBitstreamSourceDiagnostics {
+  std::size_t width{};
+  std::size_t height{};
   PixelFormat pixel_format{PixelFormat::unknown};
   std::optional<int> bit_depth{};
   bool has_icc{};
@@ -607,6 +651,8 @@ JpegBitstreamSourceDiagnostics inspect_jpeg_bitstream_source(
       if (payload_size >= 6 + static_cast<std::size_t>(component_count) * 3 && component_count > 0) {
         const auto sampling = std::to_integer<std::uint8_t>(bytes[payload_offset + 7]);
         diagnostics.bit_depth = static_cast<int>(precision);
+        diagnostics.height = read_be_u16(bytes, payload_offset + 1);
+        diagnostics.width = read_be_u16(bytes, payload_offset + 3);
         diagnostics.pixel_format = jpeg_pixel_format_from_sampling(
             component_count,
             static_cast<std::uint8_t>(sampling >> 4),
@@ -617,24 +663,6 @@ JpegBitstreamSourceDiagnostics inspect_jpeg_bitstream_source(
     offset = payload_offset + payload_size;
   }
   return diagnostics;
-}
-
-ChromaMode chroma_from_source_pixel_format(PixelFormat pixel_format) noexcept {
-  switch (pixel_format) {
-    case PixelFormat::yuv420:
-      return ChromaMode::yuv420;
-    case PixelFormat::yuv422:
-      return ChromaMode::yuv422;
-    case PixelFormat::yuv444:
-      return ChromaMode::yuv444;
-    case PixelFormat::rgb:
-    case PixelFormat::rgba:
-      return ChromaMode::yuv444;
-    case PixelFormat::gray:
-    case PixelFormat::unknown:
-    default:
-      return ChromaMode::yuv420;
-  }
 }
 
 std::string alpha_mode_name(AlphaMode mode) {
@@ -650,13 +678,13 @@ std::string alpha_mode_name(AlphaMode mode) {
 }
 
 bool image_has_metadata(const ImageBuffer& image, MetadataKind kind) noexcept {
-  return std::ranges::find_if(image.metadata, [kind](const MetadataBlock& block) {
+  return awj::compat::ranges::find_if(image.metadata, [kind](const MetadataBlock& block) {
            return block.kind == kind && !block.bytes.empty();
          }) != image.metadata.end();
 }
 
 bool sdr_only_format_conversion_needed(OutputFormat format, const ImageBuffer& image) noexcept {
-  if (format != OutputFormat::webp && format != OutputFormat::jpgli) {
+  if (format != OutputFormat::webp && format != OutputFormat::jpg) {
     return false;
   }
   const bool hdr_transfer = image.source_info &&
@@ -666,201 +694,236 @@ bool sdr_only_format_conversion_needed(OutputFormat format, const ImageBuffer& i
          hdr_transfer || (image.source_info && image.source_info->has_hdr_metadata);
 }
 
-std::uint8_t rgba_sample_to_u8(const std::byte* row, std::size_t sample,
-                                int bit_depth) noexcept {
-  if (bit_depth > 8) {
-    std::uint16_t value{};
-    std::memcpy(&value, row + sample * sizeof(value), sizeof(value));
-    return static_cast<std::uint8_t>((static_cast<std::uint32_t>(value) + 128u) / 257u);
+awj::compat::expected<void, std::string> select_output_rendition(
+    ImageDecodeResult& decoded, const AppConfig& cfg, awj::compat::stop_token stop) {
+  if (stop.stop_requested()) return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
+  if (!decoded.gain_map_alternative) return {};
+  auto& alternative = *decoded.gain_map_alternative;
+  const auto main_headroom = alternative.main_hdr_headroom_log2;
+  const auto alternate_headroom = alternative.alternate_hdr_headroom_log2;
+  if (!std::isfinite(main_headroom) || !std::isfinite(alternate_headroom) ||
+      main_headroom < 0 || alternate_headroom < 0) {
+    return awj::compat::unexpected{awj::message("Gain Map: 两端呈现 headroom 无效。", "Gain map headroom is invalid.")};
   }
-  return std::to_integer<std::uint8_t>(row[sample]);
-}
-
-struct SdrImageConversion {
-  ImageBuffer image{};
-  bool hdr_tone_mapped{};
-};
-
-std::expected<SdrImageConversion, std::string> rgba_to_rgba8_for_sdr_only_format(
-    const ImageBuffer& image) {
-  if (image.pixel_format != PixelFormat::rgba ||
-      (image.bit_depth != 8 && image.bit_depth != 16) || image.planes.empty()) {
-    return std::unexpected{"HDR/高位深 -> SDR fallback 需要 RGBA ImageBuffer。"};
+  if (decoded.image.width != alternative.image.width || decoded.image.height != alternative.image.height) {
+    return awj::compat::unexpected{awj::message("Gain Map: 两端呈现的逻辑尺寸不一致。", "Gain map renditions have different dimensions.")};
   }
-  auto hdr_signal = hdr::has_explicit_hdr_signal(image);
-  if (!hdr_signal) {
-    return std::unexpected{hdr_signal.error()};
+  for (const auto* image : {&decoded.image, &alternative.image}) {
+    if (auto valid = hdr::hdr_detail::validate_rgba(*image, awj::message("Gain Map 呈现选择", "Gain map rendition selection")); !valid)
+      return awj::compat::unexpected{valid.error()};
   }
-  if (*hdr_signal) {
-    auto tone_mapped = hdr::tone_map_to_sdr_srgb(image);
-    if (!tone_mapped) {
-      return std::unexpected{tone_mapped.error()};
-    }
-    return SdrImageConversion{.image = std::move(*tone_mapped), .hdr_tone_mapped = true};
+  auto main_color = gain_map_detail::resolve_iso_color(decoded.image, stop);
+  if (!main_color) return awj::compat::unexpected{main_color.error()};
+  auto alternate_color = gain_map_detail::resolve_iso_color(alternative.image, stop);
+  if (!alternate_color) return awj::compat::unexpected{alternate_color.error()};
+  gain_map_detail::normalize_iso_base(decoded.image, *main_color);
+  gain_map_detail::normalize_iso_base(alternative.image, *alternate_color);
+  const auto main_hdr = hdr::has_explicit_hdr_signal(decoded.image);
+  if (!main_hdr) return awj::compat::unexpected{main_hdr.error()};
+  const auto alternate_hdr = hdr::has_explicit_hdr_signal(alternative.image);
+  if (!alternate_hdr) return awj::compat::unexpected{alternate_hdr.error()};
+  if (*main_hdr != (main_headroom > 0) || *alternate_hdr != (alternate_headroom > 0)) {
+    return awj::compat::unexpected{awj::message("Gain Map: 呈现 headroom 与 SDR/HDR 色彩解释冲突。", "Gain map headroom conflicts with the SDR/HDR color metadata.")};
   }
-  if (image.sample_representation != SampleRepresentation::unorm) {
-    return std::unexpected{"无法将缺少 HDR 标记的浮点 RGBA 当作 SDR 处理。"};
+  if (main_headroom < alternate_headroom) {
+    std::swap(decoded.image, alternative.image);
+    std::swap(alternative.main_hdr_headroom_log2, alternative.alternate_hdr_headroom_log2);
   }
-  const auto& plane = image.planes.front();
-  const auto stride = decoder_common::checked_rgba_stride(image.width, "HDR -> SDR fallback");
-  if (!stride) {
-    return std::unexpected{stride.error()};
-  }
-  const auto bytes = decoder_common::checked_image_bytes(*stride, image.height,
-                                                         "HDR -> SDR fallback");
-  if (!bytes) {
-    return std::unexpected{bytes.error()};
-  }
-  auto rgba8 = decoder_common::make_byte_buffer(*bytes, "HDR -> SDR fallback");
-  if (!rgba8) {
-    return std::unexpected{rgba8.error()};
-  }
-
-  auto* out = reinterpret_cast<std::uint8_t*>(rgba8->data());
-  const std::size_t input_sample_stride = image.bit_depth > 8 ? sizeof(std::uint16_t) : 1;
-  const auto expected_input_stride = decoder_common::checked_rgba_stride(
-      image.width, "HDR -> SDR fallback", input_sample_stride);
-  if (!expected_input_stride) {
-    return std::unexpected{expected_input_stride.error()};
-  }
-  if (plane.stride < *expected_input_stride) {
-    return std::unexpected{"HDR -> SDR fallback 输入 stride 无效。"};
-  }
-
-  for (std::size_t y = 0; y < image.height; ++y) {
-    const auto* src = plane.bytes.data() + y * plane.stride;
-    auto* dst = out + y * *stride;
-    for (std::size_t x = 0; x < image.width; ++x) {
-      const std::size_t sample = x * 4;
-      dst[sample + 0] = rgba_sample_to_u8(src, sample + 0, image.bit_depth);
-      dst[sample + 1] = rgba_sample_to_u8(src, sample + 1, image.bit_depth);
-      dst[sample + 2] = rgba_sample_to_u8(src, sample + 2, image.bit_depth);
-      dst[sample + 3] = rgba_sample_to_u8(src, sample + 3, image.bit_depth);
-    }
-  }
-
-  ImageSourceInfo source_info{.pixel_format = PixelFormat::rgba,
-                              .bit_depth = 8,
-                              .color_primaries = 1,
-                              .transfer_characteristics = 13,
-                               .matrix_coefficients = 0,
-                               .color_range = 1,
-                               .has_hdr_metadata = false,
-                               .color_metadata_source = "high-bit-depth-sdr"};
-  auto fallback = decoder_common::make_rgba_image(
-      image.width, image.height, std::move(*rgba8), image.alpha_mode,
-      "HDR -> SDR fallback", source_info, 8);
-  if (!fallback) {
-    return std::unexpected{fallback.error()};
-  }
-  fallback->metadata = image.metadata;
-  return SdrImageConversion{.image = std::move(*fallback), .hdr_tone_mapped = false};
-}
-
-
-std::optional<std::pair<std::size_t, std::size_t>> limited_dimensions(
-    const ImageBuffer& image, const AppConfig& cfg) {
-  if (image.width == 0 || image.height == 0 ||
-      cfg.image_size_limit.mode == ImageSizeLimitMode::none) {
-    return std::nullopt;
-  }
-  double scale = 1.0;
-  const auto apply_edge = [&](std::optional<int> limit, std::size_t value) {
-    if (limit && value > static_cast<std::size_t>(*limit)) {
-      scale = std::min(scale, static_cast<double>(*limit) / static_cast<double>(value));
-    }
-  };
-  if (cfg.image_size_limit.mode == ImageSizeLimitMode::automatic) {
-    switch (cfg.output_format) {
-      case OutputFormat::avif:
-        apply_edge(32768, std::max(image.width, image.height));
-        break;
-      case OutputFormat::webp:
-        apply_edge(16383, std::max(image.width, image.height));
-        break;
-      case OutputFormat::jpgli:
-        apply_edge(65535, std::max(image.width, image.height));
-        break;
-      case OutputFormat::png:
-      case OutputFormat::jxl:
-      default:
-        break;
-    }
-  } else {
-    apply_edge(cfg.image_size_limit.max_width, image.width);
-    apply_edge(cfg.image_size_limit.max_height, image.height);
-    apply_edge(cfg.image_size_limit.max_long_edge, std::max(image.width, image.height));
-    apply_edge(cfg.image_size_limit.max_short_edge, std::min(image.width, image.height));
-  }
-  if (scale >= 1.0) {
-    return std::nullopt;
-  }
-  const auto width = std::max<std::size_t>(1, static_cast<std::size_t>(std::floor(image.width * scale)));
-  const auto height = std::max<std::size_t>(1, static_cast<std::size_t>(std::floor(image.height * scale)));
-  if (width == image.width && height == image.height) {
-    return std::nullopt;
-  }
-  return std::pair{width, height};
-}
-
-std::expected<ImageBuffer, std::string> resize_rgba_image_nearest(
-    const ImageBuffer& image, std::size_t new_width, std::size_t new_height) {
-  if (image.pixel_format != PixelFormat::rgba || image.planes.empty() ||
-      (image.bit_depth != 8 && image.bit_depth != 16)) {
-    return std::unexpected{"图片尺寸限制当前只支持 8/16-bit RGBA buffer。"};
-  }
-  const auto bytes_per_sample = image.bit_depth > 8 ? std::size_t{2} : std::size_t{1};
-  const auto stride = decoder_common::checked_rgba_stride(new_width, "image size limit", bytes_per_sample);
-  if (!stride) {
-    return std::unexpected{stride.error()};
-  }
-  const auto bytes = decoder_common::checked_image_bytes(*stride, new_height, "image size limit");
-  if (!bytes) {
-    return std::unexpected{bytes.error()};
-  }
-  auto out = decoder_common::make_byte_buffer(*bytes, "image size limit");
-  if (!out) {
-    return std::unexpected{out.error()};
-  }
-  const auto& src = image.planes.front();
-  const auto pixel_bytes = 4 * bytes_per_sample;
-  for (std::size_t y = 0; y < new_height; ++y) {
-    const auto sy = std::min(image.height - 1, y * image.height / new_height);
-    const auto* src_row = src.bytes.data() + sy * src.stride;
-    auto* dst_row = out->data() + y * *stride;
-    for (std::size_t x = 0; x < new_width; ++x) {
-      const auto sx = std::min(image.width - 1, x * image.width / new_width);
-      std::ranges::copy_n(src_row + sx * pixel_bytes, pixel_bytes, dst_row + x * pixel_bytes);
-    }
-  }
-  auto resized = decoder_common::make_rgba_image(new_width, new_height, std::move(*out),
-                                                 image.alpha_mode, "image size limit",
-                                                 image.source_info, image.bit_depth,
-                                                 image.sample_representation);
-  if (!resized) {
-    return std::unexpected{resized.error()};
-  }
-  resized->metadata = image.metadata;
-  return resized;
-}
-
-std::expected<void, std::string> apply_image_size_limit(ImageDecodeResult& decoded,
-                                                       const AppConfig& cfg) {
-  const auto dims = limited_dimensions(decoded.image, cfg);
-  if (!dims) {
-    return {};
-  }
-  auto resized = resize_rgba_image_nearest(decoded.image, dims->first, dims->second);
-  if (!resized) {
-    return std::unexpected{resized.error()};
-  }
-  decoded.image = std::move(*resized);
+  const bool paired = alternative.main_hdr_headroom_log2 > 0 &&
+                      alternative.alternate_hdr_headroom_log2 == 0;
+  const bool select_sdr = cfg.output_format == OutputFormat::webp ||
+      (cfg.output_format == OutputFormat::jpg && cfg.gain_map == GainMapMode::off);
+  if (paired && select_sdr) std::swap(decoded.image, alternative.image);
+  // 只有真实 SDR/HDR 配对才输出 Gain Map；其余保留所选单层，JPEG 可另生成 SDR base。
+  if (!paired || select_sdr || cfg.gain_map == GainMapMode::off || cfg.output_format == OutputFormat::png)
+    decoded.gain_map_alternative.reset();
   return {};
 }
 
+awj::compat::expected<void, std::string> ensure_gain_map_pair(
+    ImageDecodeResult& decoded, const AppConfig& cfg, awj::compat::stop_token stop, const ResourcePlan& resources) {
+  if (!gain_map_forced(cfg.gain_map) || decoded.gain_map_alternative) return {};
+  const auto hdr_signal = hdr::has_explicit_hdr_signal(decoded.image);
+  if (!hdr_signal) return awj::compat::unexpected{hdr_signal.error()};
+  if (!*hdr_signal) return awj::compat::unexpected{awj::message("强制生成 HDR 增益图需要 HDR 输入。", "Forced gain maps require HDR input.")};
+  if (cfg.output_format == OutputFormat::jpg) return {}; // The JPG encoder generates its own SDR base.
+  auto context = hdr::prepare_tone_map(decoded.image, stop, resources);
+  if (!context) return awj::compat::unexpected{context.error()};
+  auto sdr = hdr::tone_map_to_sdr_srgb(decoded.image, *context, 16, stop, resources);
+  if (!sdr) return awj::compat::unexpected{sdr.error()};
+  const float peak = std::max(context->scanned_y.peak, context->effective_tone.peak);
+  const float headroom = std::max(1.0f / 1024, std::log2(peak / 203.0f));
+  decoded.gain_map_alternative = GainMapAlternative{std::move(*sdr), headroom, 0.0f};
+  return {};
+}
+
+bool geometry_keeps_alpha(const AppConfig& cfg) noexcept {
+  return cfg.output_format != OutputFormat::jpg && cfg.alpha_policy != AlphaModePolicy::off;
+}
+
+awj::compat::expected<void, std::string> apply_image_size_limit(ImageDecodeResult& decoded,
+    const AppConfig& cfg, awj::compat::stop_token stop, const ResourcePlan& resources,
+    EncodeResult& timing, const std::function<bool(std::uint64_t)>& reserve_memory = {}) {
+  // 所有呈现成功后才提交 worker 最大值；错误或异常保留已耗时长，但不发布成功 worker 数。
+  timing.resize_workers = 0;
+  int workers{};
+  auto held_resources = resources;
+  const auto transform = [&](ImageBuffer& image, const ImageBuffer* other) -> awj::compat::expected<void, std::string> {
+    auto plan = plan_image_geometry(image.width, image.height, cfg);
+    if (!plan) return awj::compat::unexpected{plan.error()};
+    if (!plan->changes()) {
+      if (timing.resize_seconds < 0.0) timing.resize_seconds = 0.0;
+      return {};
+    }
+    ScopedStageTimer timer{timing.resize_seconds};
+    auto layer_resources = held_resources;
+    if (other) layer_resources.geometry_retained_bytes = hdr_cost::add(
+        layer_resources.geometry_retained_bytes, resident_image_bytes(*other));
+    const auto reserve = reserve_memory ? std::function<bool(std::uint64_t)>{[&](std::uint64_t bytes) {
+      if (!reserve_memory(bytes)) return false;
+      timing.memory_plan.reserved_peak_bytes = std::max(timing.memory_plan.reserved_peak_bytes, bytes);
+      return true;
+    }} : std::function<bool(std::uint64_t)>{};
+    auto admitted = admit_image_geometry(image, *plan, layer_resources, reserve);
+    if (!admitted) return awj::compat::unexpected{admitted.error()};
+    held_resources.memory_reservation_bytes = admitted->memory_limit_bytes;
+    GeometryTransformDiagnostics diagnostics{};
+    auto transformed = apply_image_geometry(image, *plan, geometry_keeps_alpha(cfg), stop, *admitted, &diagnostics);
+    if (!transformed) return awj::compat::unexpected{transformed.error()};
+    image = std::move(*transformed);
+    workers = std::max(workers, diagnostics.workers);
+    return {};
+  };
+  if (auto result = transform(decoded.image, decoded.gain_map_alternative ? &decoded.gain_map_alternative->image : nullptr); !result) return result;
+  if (decoded.gain_map_alternative) {
+    if (auto result = transform(decoded.gain_map_alternative->image, &decoded.image); !result) return result;
+  }
+  timing.resize_workers = workers;
+  return {};
+}
+
+class GeometryAnimationReader final : public AnimationReader {
+ public:
+  // 读取与编码均为同步；调用方在编码器返回前持有计时与 cfg，计数器和借用帧不逃逸。
+  GeometryAnimationReader(std::unique_ptr<AnimationReader> reader, const AppConfig& cfg,
+                          ResourcePlan resources, EncodeResult& timing,
+                          std::function<bool(std::uint64_t)> reserve_memory = {})
+      : reader_{std::move(reader)}, cfg_{cfg}, info_{reader_->info()}, resources_{normalize_memory_policy_resources(cfg, resources)}, timing_{timing},
+        reserve_memory_{std::move(reserve_memory)} {
+    const auto threads = per_file_thread_budget(resources_);
+    if (resources_.memory_limit_bytes && !resources_.memory_reservation_bytes && !reserve_memory_) {
+      const auto budget = resource_memory_budget(resources_);
+      if (!budget) error_ = awj::message("动画每文件内存预算不足。", "Insufficient memory for this animation.");
+      else resources_.memory_limit_bytes = budget;
+    }
+    resources_.encoder_threads_per_file = threads;
+    resources_.file_parallelism = 1;
+    auto plan = plan_image_geometry(info_.width, info_.height, cfg_);
+    if (!plan) error_ = plan.error();
+    else {
+      plan_ = *plan;
+      info_.width = plan->canvas_width; info_.height = plan->canvas_height;
+    }
+  }
+  const AnimationInfo& info() const noexcept override { return info_; }
+  const ImageBuffer& frame() const noexcept override { return transformed_ ? *transformed_ : reader_->frame(); }
+  std::uint64_t memory_usage_bytes() const noexcept override {
+    return hdr_cost::add(underlying_memory_bytes(), transformed_ ? resident_image_bytes(*transformed_) : 0);
+  }
+  // 编码器在 next() 前已预约 reader、编码工作区及保留流；嵌套读取/缩放期间，
+  // 继续保留已接受额度中的非 reader 部分，几何增长必须先取得新增字节。
+  void bind_encoding_memory(NativeEncodeSettings& settings) {
+    reserve_memory_ = settings.memory_reservation;
+    note_encoding_reservation(settings.memory_base_reservation);
+    settings.memory_reservation = [this, reserve = reserve_memory_](std::uint64_t bytes) {
+      if (reserve && !reserve(bytes)) return false;
+      note_encoding_reservation(bytes);
+      return true;
+    };
+  }
+  double read_seconds() const noexcept { return read_seconds_; }
+  [[nodiscard]] ScopedStageTimer time_encode(double& seconds) const noexcept {
+    return ScopedStageTimer{seconds, &read_seconds_};
+  }
+  awj::compat::expected<bool, std::string> next(awj::compat::stop_token stop = {}) override {
+    ScopedStageTimer read_timer{read_seconds_};
+    const auto previous_workers = std::exchange(timing_.resize_workers, 0);
+    if (!error_.empty()) return awj::compat::unexpected{error_};
+    if (transformed_) {
+      ScopedStageTimer timer{timing_.resize_seconds};
+      transformed_.reset();
+    }
+    auto next = [&] {
+      ScopedStageTimer timer{timing_.decode_seconds};
+      return reader_->next(stop);
+    }();
+    if (!next) return next;
+    if (!*next) {
+      timing_.resize_workers = previous_workers;
+      return false;
+    }
+    if (plan_->changes()) {
+      ScopedStageTimer timer{timing_.resize_seconds};
+      auto transform_resources = resources_;
+      std::uint64_t frame_bytes{};
+      for (const auto& plane : reader_->frame().planes)
+        frame_bytes = hdr_cost::add(frame_bytes, hdr_cost::add(plane.bytes.capacity(), plane.borrowed.size()));
+      const auto underlying = underlying_memory_bytes();
+      const auto other = underlying > frame_bytes ? underlying - frame_bytes : 0;
+      transform_resources.geometry_retained_bytes = hdr_cost::add(transform_resources.geometry_retained_bytes,
+          hdr_cost::add(other, encoder_retained_bytes_));
+      auto admitted = admit_image_geometry(reader_->frame(), *plan_, transform_resources, reserve_memory_);
+      if (!admitted) return awj::compat::unexpected{admitted.error()};
+      resources_.memory_reservation_bytes = admitted->memory_limit_bytes;
+      if (reserve_memory_ && admitted->memory_limit_bytes)
+        timing_.memory_plan.reserved_peak_bytes = std::max(timing_.memory_plan.reserved_peak_bytes, admitted->memory_limit_bytes);
+      GeometryTransformDiagnostics diagnostics{};
+      auto result = apply_image_geometry(reader_->frame(), *plan_, geometry_keeps_alpha(cfg_), stop, *admitted, &diagnostics);
+      if (!result) return awj::compat::unexpected{result.error()};
+      transformed_ = std::move(*result);
+      timing_.resize_workers = std::max(previous_workers, diagnostics.workers);
+    } else {
+      const auto required = hdr_cost::add(memory_usage_bytes(), hdr_cost::add(encoder_retained_bytes_, resources_.geometry_retained_bytes));
+      if (required == UINT64_MAX) return awj::compat::unexpected{awj::message("动画阅读器工作集尺寸溢出。", "Animation working set size overflow.")};
+      if (!encoding_defaults::current_memory_policy().unrestricted_memory && required > resource_memory_budget(resources_)) {
+        if (!reserve_memory_ || required > resources_.memory_limit_bytes || !reserve_memory_(required))
+          return awj::compat::unexpected{awj::message("动画阅读器无法取得工作集预约。", "Could not reserve memory for animation decoding.")};
+        resources_.memory_reservation_bytes = required;
+      }
+      if (timing_.resize_seconds < 0.0) timing_.resize_seconds = 0.0;
+      timing_.resize_workers = previous_workers;
+    }
+    return true;
+  }
+ private:
+  std::uint64_t underlying_memory_bytes() const noexcept {
+    // info_ 复制 reader 索引；reader 的字节报告若已含平面/容器元数据，
+    // 几何估算仍保守地再次计入这些描述数据。
+    return hdr_cost::add(std::max(reader_->memory_usage_bytes(), resident_image_bytes(reader_->frame())), hdr_cost::add(
+        hdr_cost::multiply(info_.durations.capacity(), sizeof(FrameDuration)), hdr_cost::add(info_.decoder_id.capacity(), 1)));
+  }
+  void note_encoding_reservation(std::uint64_t bytes) noexcept {
+    const auto reader_bytes = memory_usage_bytes();
+    encoder_retained_bytes_ = bytes > reader_bytes ? bytes - reader_bytes : 0;
+    resources_.memory_reservation_bytes = resources_.memory_limit_bytes ? bytes : 0;
+  }
+  std::unique_ptr<AnimationReader> reader_;
+  const AppConfig& cfg_;
+  AnimationInfo info_;
+  ResourcePlan resources_;
+  EncodeResult& timing_;
+  std::optional<ImageGeometryPlan> plan_;
+  std::optional<ImageBuffer> transformed_;
+  std::string error_;
+  double read_seconds_{};
+  std::function<bool(std::uint64_t)> reserve_memory_;
+  std::uint64_t encoder_retained_bytes_{};
+};
+
 std::string chroma_name_from_pixel_format(PixelFormat pixel_format) {
-  const auto chroma = chroma_from_source_pixel_format(pixel_format);
-  return chroma == ChromaMode::auto_keep ? "unknown" : chroma_mode_name(chroma);
+  if (pixel_format == PixelFormat::gray) return "400";
+  return pixel_format == PixelFormat::unknown ? "unknown"
+                                             : chroma_mode_name(avif_auto_chroma(pixel_format));
 }
 
 std::string source_chroma_name(const ImageBuffer& image) {
@@ -871,29 +934,24 @@ std::string source_chroma_name(const ImageBuffer& image) {
 }
 
 ChromaMode lossless_source_chroma(const ImageBuffer& image) noexcept {
-  if (image.source_info) {
-    return chroma_from_source_pixel_format(image.source_info->pixel_format);
-  }
-  return ChromaMode::auto_keep;
+  return avif_auto_chroma(image.source_info ? image.source_info->pixel_format
+                                          : image.pixel_format);
 }
 
-AvifColorRepresentation effective_avif_color_representation(
+ColorRepresentation effective_color_representation(
     const AppConfig& cfg, const ImageBuffer& image) noexcept {
-  if (cfg.avif_color_representation != AvifColorRepresentation::source) {
-    return cfg.avif_color_representation;
-  }
-  if (!image.source_info) {
-    return image.pixel_format == PixelFormat::rgb ||
-                   image.pixel_format == PixelFormat::rgba
-               ? AvifColorRepresentation::rgb_identity
-               : AvifColorRepresentation::yuv;
-  }
-  const auto format = image.source_info->pixel_format;
+  const auto fallback = default_color(cfg.output_format);
+  if (cfg.color_representation == ColorRepresentation::automatic) return fallback;
+  if (cfg.color_representation != ColorRepresentation::source) return cfg.color_representation;
+  if (cfg.chroma_mode == ChromaMode::yuv400) return fallback;
+  const auto format = image.source_info ? image.source_info->pixel_format : image.pixel_format;
+  if (image.source_info && image.source_info->source_xyb)
+    return cfg.output_format == OutputFormat::avif ? fallback : ColorRepresentation::xyb;
+  if (format == PixelFormat::gray) return fallback;
   if (format == PixelFormat::rgb || format == PixelFormat::rgba ||
-      image.source_info->matrix_coefficients == 0) {
-    return AvifColorRepresentation::rgb_identity;
-  }
-  return AvifColorRepresentation::yuv;
+      (image.source_info && image.source_info->matrix_coefficients == 0))
+    return cfg.output_format == OutputFormat::jpg ? fallback : ColorRepresentation::rgb_identity;
+  return fallback;
 }
 
 std::optional<int> lossless_source_bit_depth(const ImageBuffer& image) noexcept {
@@ -935,27 +993,33 @@ bool has_user_cicp_settings(const AppConfig& cfg) noexcept {
          cfg.color_range;
 }
 
-bool has_user_hdr_settings(const AppConfig& cfg) noexcept {
-  return !cfg.mastering_display.empty() || !cfg.content_light.empty();
-}
+
 
 bool has_user_color_settings(const AppConfig& cfg) noexcept {
-  return has_user_cicp_settings(cfg) || has_user_hdr_settings(cfg);
+  return has_user_cicp_settings(cfg);
+}
+
+bool requested_color_conversion_needed(const ImageBuffer& image, const AppConfig& cfg) noexcept {
+  if (!cfg.color_primaries && !cfg.transfer_characteristics) return false;
+  const auto& info = image.source_info;
+  return image.sample_representation == SampleRepresentation::ieee_half_float || !info ||
+      (cfg.color_primaries && info->color_primaries != cfg.color_primaries) ||
+      (cfg.transfer_characteristics && info->transfer_characteristics != cfg.transfer_characteristics);
 }
 
 bool avif_lossless_passthrough_allowed(const AppConfig& cfg,
                                        const fs::path& path) {
-  return avif_lossless_requested(cfg) && avif_lossless_passthrough_source(path) &&
+  return cfg.gain_map == GainMapMode::auto16 && !cfg.avif_layers.enabled() && avif_lossless_requested(cfg) && avif_lossless_passthrough_source(path) &&
          cfg.avif_encoder == AvifEncoderMode::automatic && cfg.chroma_mode == ChromaMode::auto_keep &&
-         cfg.avif_color_representation != AvifColorRepresentation::rgb_identity &&
+         cfg.color_representation != ColorRepresentation::rgb_identity &&
          !cfg.bit_depth && cfg.alpha_policy != AlphaModePolicy::off && !cfg.strip_metadata &&
          !has_user_color_settings(cfg);
 }
 
 bool jxl_jpeg_bitstream_transcode_allowed(const AppConfig& cfg,
                                           const fs::path& path) {
-  return cfg.output_format == OutputFormat::jxl && jxl_jpeg_bitstream_source(path) &&
-         !cfg.strip_metadata && !has_user_color_settings(cfg);
+  return !gain_map_forced(cfg.gain_map) && cfg.jxl_jpeg_lossless && cfg.output_format == OutputFormat::jxl && cfg.bit_depth == 8 &&
+         jxl_jpeg_bitstream_source(path) && !cfg.strip_metadata && !has_user_color_settings(cfg);
 }
 
 bool encoder_supports_alpha(AvifEncoderMode mode) noexcept {
@@ -987,14 +1051,14 @@ std::string applied_alpha_name(bool source_has_alpha_channel,
   return "stripped";
 }
 
-std::expected<void, std::string> populate_regular_alpha_decision(
+awj::compat::expected<void, std::string> populate_regular_alpha_decision(
     NativeEncodeSettings& settings,
     const ImageBuffer& image,
     const AppConfig& cfg) {
   const auto has_non_opaque_alpha = decoder_common::has_non_opaque_alpha(image,
                                                                          "native encoder");
   if (!has_non_opaque_alpha) {
-    return std::unexpected{has_non_opaque_alpha.error()};
+    return awj::compat::unexpected{has_non_opaque_alpha.error()};
   }
   settings.has_non_opaque_alpha = *has_non_opaque_alpha;
   settings.encoder_supports_alpha = encoder_supports_alpha(cfg.output_format);
@@ -1006,19 +1070,19 @@ std::expected<void, std::string> populate_regular_alpha_decision(
                                               preserve_alpha,
                                               settings.encoder_supports_alpha);
   if (!settings.source_has_alpha_channel) {
-    settings.alpha_reason = "源图没有 alpha 通道";
+    settings.alpha_reason = awj::message("源图没有 alpha 通道", "Input has no alpha channel");
   } else if (cfg.alpha_policy == AlphaModePolicy::off) {
-    settings.alpha_reason = "用户请求移除 alpha";
+    settings.alpha_reason = awj::message("用户请求移除 alpha", "Alpha removed by request");
   } else if (cfg.alpha_policy == AlphaModePolicy::automatic && !*has_non_opaque_alpha) {
-    settings.alpha_reason = "auto 移除全不透明 alpha";
+    settings.alpha_reason = awj::message("auto 移除全不透明 alpha", "Removed fully opaque alpha");
   } else if (cfg.alpha_policy == AlphaModePolicy::automatic && settings.encoder_supports_alpha) {
-    settings.alpha_reason = "auto 保留非不透明 alpha，因为当前编码器支持 alpha";
+    settings.alpha_reason = awj::message("auto 保留非不透明 alpha，因为当前编码器支持 alpha", "Kept non-opaque alpha");
   } else if (cfg.alpha_policy == AlphaModePolicy::automatic) {
-    settings.alpha_reason = "auto 移除 alpha，因为当前编码器不支持 alpha";
+    settings.alpha_reason = awj::message("auto 移除 alpha，因为当前编码器不支持 alpha", "Encoder does not support alpha");
   } else if (settings.encoder_supports_alpha) {
-    settings.alpha_reason = "force 保留源图 alpha 通道";
+    settings.alpha_reason = awj::message("force 保留源图 alpha 通道", "Preserved alpha by request");
   } else {
-    settings.alpha_reason = "force 请求保留 alpha，但当前编码器不支持 alpha";
+    settings.alpha_reason = awj::message("force 请求保留 alpha，但当前编码器不支持 alpha", "Cannot keep alpha with this encoder");
   }
   return {};
 }
@@ -1044,28 +1108,27 @@ void populate_source_image_diagnostics(NativeEncodeSettings& settings,
   }
 }
 
-void populate_regular_color_decision(NativeEncodeSettings& settings, const AppConfig& cfg) {
-  if (cfg.strip_metadata) {
-    settings.applied_icc = settings.source_has_icc ? "stripped" : "none";
-    settings.applied_hdr_metadata = settings.source_has_hdr_metadata ? "stripped" : "none";
-    settings.color_metadata_source = "stripped";
-    settings.color_reason = "用户请求移除元数据";
-    return;
-  }
+void populate_rendition_diagnostics(NativeEncodeSettings& settings, const ImageBuffer& image, bool hdr) {
+  settings.rendition.selected = hdr ? "hdr" : "sdr";
+  settings.rendition.origin = rendition_origin_name(image.source_info
+      ? image.source_info->rendition_origin : RenditionOrigin::input);
+  settings.rendition.reference_chroma = source_chroma_name(image);
+  settings.rendition.reference_bit_depth = rendition_reference_depth(image);
+  settings.rendition.reused_sdr = !hdr && image.source_info && image.source_info->source_has_gain_map;
+}
 
-  settings.applied_icc = settings.source_has_icc ? "kept" : "none";
-  settings.applied_hdr_metadata = settings.source_has_hdr_metadata ? "not-written" : "none";
-  if (settings.source_has_icc) {
-    settings.color_metadata_source = "source-icc";
-    settings.color_reason = "使用源图 ICC profile 写入编码器元数据";
-  } else {
-    settings.color_metadata_source = "encoder-default";
-    settings.color_reason = settings.source_has_hdr_metadata || settings.source_color_primaries ||
-                                    settings.source_transfer_characteristics ||
-                                    settings.source_matrix_coefficients || settings.source_color_range
-                                ? "当前编码器未写入源图 CICP/HDR 元数据，使用编码器默认值"
-                                : "源图色彩元数据未知，使用编码器默认值";
-  }
+void populate_regular_color_decision(NativeEncodeSettings& settings, const AppConfig& cfg) {
+  settings.applied_color_primaries = choose_color_value(cfg.color_primaries, settings.source_color_primaries);
+  settings.applied_transfer_characteristics = choose_color_value(cfg.transfer_characteristics, settings.source_transfer_characteristics);
+  settings.applied_matrix_coefficients = choose_color_value(cfg.matrix_coefficients, settings.source_matrix_coefficients);
+  settings.applied_color_range = choose_color_value(cfg.color_range, settings.source_color_range);
+  const bool overridden = cfg.color_primaries || cfg.transfer_characteristics;
+  settings.applied_icc = settings.source_has_icc ? (overridden ? "not-written" : "kept") : "none";
+  settings.applied_hdr_metadata = settings.source_has_hdr_metadata ? (cfg.strip_metadata ? "kept-essential-color" : "kept") : "none";
+  settings.color_metadata_source = overridden ? "user-cicp-settings" : settings.source_has_icc ? "source-icc" : "source-cicp";
+  settings.color_reason = cfg.strip_metadata
+      ? awj::message("移除可选元数据，保留解释所选呈现所必需的 ICC/CICP", "Removed optional metadata and retained required ICC/CICP")
+      : awj::message("继承所选呈现的色彩解释，不因 SDR/HDR 改变编码精度", "Inherited color information from the selected rendition");
 }
 
 void populate_jxl_jpeg_bitstream_source_diagnostics(NativeEncodeSettings& settings,
@@ -1080,16 +1143,16 @@ void populate_jxl_jpeg_bitstream_source_diagnostics(NativeEncodeSettings& settin
   settings.has_non_opaque_alpha = false;
   settings.encoder_supports_alpha = encoder_supports_alpha(cfg.output_format);
   settings.applied_alpha = applied_alpha_name(false, false, settings.encoder_supports_alpha);
-  settings.alpha_reason = "源图没有 alpha 通道";
+  settings.alpha_reason = awj::message("源图没有 alpha 通道", "Input has no alpha channel");
   settings.source_has_icc = source.has_icc;
   settings.source_has_hdr_metadata = false;
   populate_regular_color_decision(settings, cfg);
-  settings.chroma_reason = "无损转封装保留 JPEG 码流 chroma";
-  settings.bit_depth_reason = "无损转封装保留 JPEG 码流 bit-depth";
+  settings.chroma_reason = awj::message("无损转封装保留 JPEG 码流 chroma", "Reversible JPEG recompression preserves chroma");
+  settings.bit_depth_reason = awj::message("无损转封装保留 JPEG 码流 bit-depth", "Reversible JPEG recompression preserves bit depth");
   settings.color_metadata_source = settings.source_has_icc ? "source-icc" : "jpeg-bitstream";
   settings.color_reason = settings.source_has_icc
-                              ? "无损转封装保留 JPEG 码流 ICC profile"
-                              : "无损转封装保留 JPEG 码流元数据";
+                              ? awj::message("无损转封装保留 JPEG 码流 ICC profile", "Reversible JPEG recompression preserves ICC")
+                              : awj::message("无损转封装保留 JPEG 码流元数据", "Reversible JPEG recompression preserves metadata");
 }
 
 void populate_source_diagnostics(NativeEncodeSettings& settings,
@@ -1121,7 +1184,7 @@ std::string applied_hdr_metadata_name(const NativeEncodeSettings& settings,
     return "none";
   }
   if (strip_metadata) {
-    return "stripped";
+    return "kept-essential-color";
   }
   if (source_hdr_content_light_kept(settings, strip_metadata, user_color_settings) ||
       source_hdr_cicp_kept(settings, strip_metadata, user_color_settings)) {
@@ -1135,57 +1198,7 @@ std::string applied_hdr_metadata_name(const NativeEncodeSettings& settings,
   return applied_hdr_metadata_name(settings, cfg.strip_metadata, has_user_color_settings(cfg));
 }
 
-void ignore_svt_only_hdr_for_non_svt_encoder(NativeEncodeSettings& settings,
-                                             const AppConfig& cfg) {
-  if (!has_user_hdr_settings(cfg) || has_user_cicp_settings(cfg)) {
-    return;
-  }
-
-  settings.applied_icc = settings.source_has_icc
-                             ? (cfg.strip_metadata ? "stripped" : "kept")
-                             : "none";
-  settings.applied_hdr_metadata = applied_hdr_metadata_name(settings, cfg.strip_metadata, false);
-  if (cfg.strip_metadata) {
-    settings.color_metadata_source = "stripped";
-    settings.color_reason = "用户请求移除元数据";
-  } else if (settings.source_has_icc) {
-    settings.color_metadata_source = "source-icc";
-    settings.color_reason = "使用源图 ICC profile 写入编码器元数据";
-  } else if (settings.applied_color_primaries || settings.applied_transfer_characteristics ||
-             settings.applied_matrix_coefficients || settings.applied_color_range) {
-    if (settings.color_metadata_source.empty() ||
-        settings.color_metadata_source == "user-svt-settings") {
-      settings.color_metadata_source = "source-cicp";
-    }
-    settings.color_reason = "使用源图 CICP 字段写入编码器设置";
-  } else {
-    settings.color_metadata_source = "encoder-default";
-    settings.color_reason = "源图色彩元数据未知，使用编码器默认值";
-  }
-}
-
 void populate_color_decision(NativeEncodeSettings& settings, const AppConfig& cfg) {
-  if (cfg.strip_metadata) {
-    settings.applied_color_primaries = cfg.color_primaries;
-    settings.applied_transfer_characteristics = cfg.transfer_characteristics;
-    settings.applied_matrix_coefficients = cfg.matrix_coefficients;
-    settings.applied_color_range = cfg.color_range;
-    settings.svtav1hdr.color_primaries = cfg.color_primaries;
-    settings.svtav1hdr.transfer_characteristics = cfg.transfer_characteristics;
-    settings.svtav1hdr.matrix_coefficients = cfg.matrix_coefficients;
-    settings.svtav1hdr.color_range = cfg.color_range;
-    settings.applied_icc = settings.source_has_icc ? "stripped" : "none";
-    settings.applied_hdr_metadata = applied_hdr_metadata_name(settings, cfg);
-    if (has_user_color_settings(cfg)) {
-      settings.color_metadata_source = "user-svt-settings";
-      settings.color_reason = "已移除源图元数据，并使用用户 color/HDR 设置";
-    } else {
-      settings.color_metadata_source = "stripped";
-      settings.color_reason = "用户请求移除元数据";
-    }
-    return;
-  }
-
   settings.applied_color_primaries = choose_color_value(cfg.color_primaries,
                                                         settings.source_color_primaries);
   settings.applied_transfer_characteristics = choose_color_value(cfg.transfer_characteristics,
@@ -1194,92 +1207,44 @@ void populate_color_decision(NativeEncodeSettings& settings, const AppConfig& cf
                                                             settings.source_matrix_coefficients);
   settings.applied_color_range = choose_color_value(cfg.color_range,
                                                     settings.source_color_range);
-  settings.svtav1hdr.color_primaries = settings.applied_color_primaries;
-  settings.svtav1hdr.transfer_characteristics = settings.applied_transfer_characteristics;
-  settings.svtav1hdr.matrix_coefficients = settings.applied_matrix_coefficients;
-  settings.svtav1hdr.color_range = settings.applied_color_range;
 
   const bool user_color_settings = has_user_color_settings(cfg);
   settings.applied_icc = settings.source_has_icc
-                             ? (user_color_settings ? "not-written" : "kept")
+                             ? (cfg.color_primaries || cfg.transfer_characteristics ? "not-written" : "kept")
                              : "none";
   settings.applied_hdr_metadata = applied_hdr_metadata_name(settings, cfg);
   if (user_color_settings) {
-    settings.color_metadata_source = "user-svt-settings";
-    settings.color_reason = "用户 color/HDR 设置覆盖源图元数据";
+    settings.color_metadata_source = "user-cicp-settings";
+    settings.color_reason = awj::message("用户 color/HDR 设置覆盖源图元数据", "Explicit color or HDR settings override source metadata");
   } else if (settings.source_has_icc) {
     settings.color_metadata_source = "source-icc";
-    settings.color_reason = "使用源图 ICC profile 写入编码器元数据";
+    settings.color_reason = awj::message("使用源图 ICC profile 写入编码器元数据", "Source ICC applied");
   } else if (settings.applied_color_primaries || settings.applied_transfer_characteristics ||
              settings.applied_matrix_coefficients || settings.applied_color_range) {
     if (settings.color_metadata_source.empty()) {
       settings.color_metadata_source = "source-cicp";
     }
-    settings.color_reason = "使用源图 CICP 字段写入编码器设置";
+    settings.color_reason = awj::message("使用源图 CICP 字段写入编码器设置", "Source CICP applied");
   } else {
     settings.color_metadata_source = "encoder-default";
-    settings.color_reason = "源图色彩元数据未知，使用编码器默认值";
+    settings.color_reason = awj::message("源图色彩元数据未知，使用编码器默认值", "No source color information, using encoder defaults");
   }
 }
 
 void populate_applied_avif_color_diagnostics(NativeEncodeSettings& settings,
                                              const AppConfig& cfg,
-                                             AvifEncoderMode encoder,
                                              ChromaMode chroma,
                                              bool lossless) {
-  if (encoder == AvifEncoderMode::zenrav1e) {
-    if (settings.applied_icc == "kept") {
-      settings.applied_icc = settings.source_has_icc ? "not-written" : "none";
-    }
-    if (settings.applied_hdr_metadata == "kept") {
-      settings.applied_hdr_metadata = settings.source_has_hdr_metadata ? "not-written" : "none";
-    }
-    settings.color_metadata_source = "zenravif-bridge-default";
-    settings.color_reason = "zenravif bridge 未暴露 CICP/HDR 元数据控制";
-    return;
-  }
 
-  if (encoder == AvifEncoderMode::svt) {
-    settings.applied_color_primaries = settings.svtav1hdr.color_primaries.value_or(1);
-    settings.applied_transfer_characteristics = settings.svtav1hdr.transfer_characteristics.value_or(13);
-    settings.applied_matrix_coefficients = settings.svtav1hdr.matrix_coefficients.value_or(1);
-    settings.applied_color_range = settings.svtav1hdr.color_range.value_or(1);
-    if (settings.avif_color_representation !=
-            AvifColorRepresentation::rgb_identity &&
-        (*settings.applied_matrix_coefficients == 0 ||
-         *settings.applied_matrix_coefficients == 2)) {
-      const bool bt2020 = settings.source_color_primaries == 9 ||
-                          settings.source_matrix_coefficients == 9;
-      settings.applied_matrix_coefficients = bt2020 ? 9 : 1;
-      settings.svtav1hdr.matrix_coefficients =
-          settings.applied_matrix_coefficients;
-      settings.color_metadata_source =
-          bt2020 ? "source-bt2020-ncl" : "yuv-bt709-fallback";
-      settings.color_reason =
-          bt2020
-              ? "YUV 颜色表示将 Identity/未知 matrix 回退为 BT.2020 NCL"
-              : "YUV 颜色表示将 Identity/未知 matrix 回退为 BT.709";
-    }
-    if (has_user_hdr_settings(cfg)) {
-      settings.applied_hdr_metadata = "user-svt-settings";
-    }
-    if (settings.color_metadata_source == "stripped") {
-      settings.color_metadata_source = "svt-encoder-default";
-      settings.color_reason = "已移除源图元数据，并使用 svt-av1-hdr 默认值";
-    } else if (settings.color_metadata_source == "encoder-default") {
-      settings.color_metadata_source = "svt-encoder-default";
-      settings.color_reason = "源图色彩元数据未知，使用 svt-av1-hdr 默认值";
-    }
-    return;
-  }
+
+
 
   const bool user_cicp_settings = has_user_cicp_settings(cfg);
-  ignore_svt_only_hdr_for_non_svt_encoder(settings, cfg);
-  if (user_cicp_settings && settings.color_metadata_source == "user-svt-settings") {
+  if (user_cicp_settings && settings.color_metadata_source == "user-cicp-settings") {
     settings.color_metadata_source = "user-cicp-settings";
     settings.color_reason = cfg.strip_metadata
-                                ? "已移除源图元数据，并使用用户 CICP 设置"
-                                : "用户 CICP 设置覆盖源图元数据";
+                                ? awj::message("已移除源图元数据，并使用用户 CICP 设置", "Source metadata removed and explicit CICP applied")
+                                : awj::message("用户 CICP 设置覆盖源图元数据", "Explicit CICP overrides source metadata");
   }
 
   settings.applied_color_primaries = cfg.color_primaries
@@ -1302,12 +1267,12 @@ void populate_applied_avif_color_diagnostics(NativeEncodeSettings& settings,
   if (!settings.applied_transfer_characteristics && !lossless && settings.applied_icc != "kept") {
     settings.applied_transfer_characteristics = 13;
   }
-  if (settings.avif_color_representation ==
-      AvifColorRepresentation::rgb_identity) {
+  if (settings.color_representation ==
+      ColorRepresentation::rgb_identity) {
     settings.applied_matrix_coefficients = 0;
     settings.applied_color_range = 1;
     settings.color_metadata_source = "aom-rgb-identity";
-    settings.color_reason = "RGB(A)/GBR(A) Identity 强制使用 identity matrix 与 4:4:4";
+    settings.color_reason = awj::message("RGB(A)/GBR(A) Identity 强制使用 identity matrix 与 4:4:4", "RGB(A) uses the identity matrix and 4:4:4");
   } else if (!settings.applied_matrix_coefficients ||
              *settings.applied_matrix_coefficients == 0 ||
              *settings.applied_matrix_coefficients == 2) {
@@ -1316,25 +1281,25 @@ void populate_applied_avif_color_diagnostics(NativeEncodeSettings& settings,
     settings.applied_matrix_coefficients = bt2020 ? 9 : 1;
     settings.color_metadata_source = bt2020 ? "source-bt2020-ncl" : "yuv-bt709-fallback";
     settings.color_reason = bt2020
-                                ? "YUV 颜色表示将 Identity/未知 matrix 回退为 BT.2020 NCL"
-                                : "YUV 颜色表示将 Identity/未知 matrix 回退为 BT.709";
+                                ? awj::message("YUV 颜色表示将 Identity/未知 matrix 回退为 BT.2020 NCL", "YUV uses BT.2020 NCL for an unspecified or identity matrix")
+                                : awj::message("YUV 颜色表示将 Identity/未知 matrix 回退为 BT.709", "YUV uses BT.709 for an unspecified or identity matrix");
   }
 
-  if (settings.avif_color_representation == AvifColorRepresentation::yuv &&
+  if (settings.color_representation == ColorRepresentation::yuv &&
       lossless && chroma == ChromaMode::yuv444 && !cfg.matrix_coefficients &&
       !settings.source_matrix_coefficients) {
     settings.color_metadata_source = "yuv-bt709-fallback";
-    settings.color_reason = "无损 YUV 4:4:4 使用 BT.709 matrix，不隐式切换 Identity";
+    settings.color_reason = awj::message("无损 YUV 4:4:4 使用 BT.709 matrix，不隐式切换 Identity", "Lossless YUV 4:4:4 uses BT.709");
   } else if (settings.color_metadata_source == "stripped" &&
              (settings.applied_color_primaries || settings.applied_transfer_characteristics ||
               settings.applied_matrix_coefficients || settings.applied_color_range)) {
     settings.color_metadata_source = user_cicp_settings ? "user-cicp-settings" : "aom-encoder-default";
     settings.color_reason = user_cicp_settings
-                                ? "已移除源图元数据，并使用用户 CICP 设置"
-                                : "已移除源图元数据，并使用 AOM/libavif 默认值";
+                                ? awj::message("已移除源图元数据，并使用用户 CICP 设置", "Source metadata removed and explicit CICP applied")
+                                : awj::message("已移除源图元数据，并使用 AOM/libavif 默认值", "Metadata removed, using AOM/libavif defaults");
   } else if (settings.color_metadata_source == "encoder-default") {
     settings.color_metadata_source = "aom-encoder-default";
-    settings.color_reason = "源图色彩元数据未知，使用 AOM/libavif 默认值";
+    settings.color_reason = awj::message("源图色彩元数据未知，使用 AOM/libavif 默认值", "No source color information, using AOM/libavif defaults");
   }
 }
 
@@ -1343,22 +1308,24 @@ std::atomic<std::uint64_t> output_temp_counter{};
 fs::path make_output_temp_path(const fs::path& target) {
   const auto parent = target.parent_path();
   const auto id = output_temp_counter.fetch_add(1, std::memory_order_relaxed);
-  return parent / std::format(L".awj-output-{}-{}.tmp", current_process_id(), id);
+  return parent / awj::compat::format(L".awj-output-{}-{}.tmp", current_process_id(), id);
 }
 
-std::expected<void, std::string> write_output_bytes(const fs::path& path,
+awj::compat::expected<void, std::string> write_output_bytes(const fs::path& path,
                                                     std::span<const std::byte> bytes,
                                                     bool replace_existing,
-                                                    std::stop_token stop_token = {}) {
+                                                    awj::compat::stop_token stop_token = {}) {
   try {
     if (stop_token.stop_requested()) {
-      return std::unexpected{"任务已取消。"};
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
     }
     if (bytes.empty()) {
-      return std::unexpected{std::format("输出内容为空，无法写入输出文件: {}", display_path_for_user(path))};
+      return awj::compat::unexpected{awj::message_format("输出内容为空，无法写入输出文件: {}",
+        "Cannot write an empty output file: {}", display_path_for_user(path))};
     }
     if (bytes.size() > encoding_defaults::effective_max_input_file_bytes()) {
-      return std::unexpected{std::format("输出内容超过当前运行时上限，无法写入输出文件: {}",
+      return awj::compat::unexpected{awj::message_format("输出内容超过当前运行时上限，无法写入输出文件: {}",
+        "Output exceeds the runtime limit: {}",
                                         display_path_for_user(path))};
     }
     const auto parent = path.parent_path();
@@ -1366,12 +1333,13 @@ std::expected<void, std::string> write_output_bytes(const fs::path& path,
     if (!parent.empty()) {
       fs::create_directories(parent, ec);
       if (ec) {
-        return std::unexpected{std::format("无法创建输出目录 {}: {}",
+        return awj::compat::unexpected{awj::message_format("无法创建输出目录 {}: {}",
+        "Could not create output directory {}: {}",
                                            display_path_for_user(parent), ec.message())};
       }
     }
     if (stop_token.stop_requested()) {
-      return std::unexpected{"任务已取消。"};
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
     }
     std::optional<fs::path> temp_path;
     for (int attempt = 0;
@@ -1387,56 +1355,60 @@ std::expected<void, std::string> write_output_bytes(const fs::path& path,
       } else {
         auto failure = std::move(written.error());
         if (!output_temp_name_collision(failure.create_error)) {
-          return std::unexpected{std::move(failure.message)};
+          return awj::compat::unexpected{std::move(failure.message)};
         }
       }
     }
     if (!temp_path) {
-      return std::unexpected{std::format("无法创建唯一临时输出路径: {}",
+      return awj::compat::unexpected{awj::message_format("无法创建唯一临时输出路径: {}",
+        "Could not create a unique temporary output path: {}",
                                          display_path_for_user(path))};
     }
     TempOutputFile temp{*temp_path};
     if (stop_token.stop_requested()) {
-      return std::unexpected{"任务已取消。"};
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
     }
-    if (auto attributes = clear_transient_file_attributes(*temp_path, "临时输出文件"); !attributes) {
-      return std::unexpected{attributes.error()};
+    if (auto attributes = clear_transient_file_attributes(*temp_path, awj::message("临时输出文件", "temporary file")); !attributes) {
+      return awj::compat::unexpected{attributes.error()};
     }
     if (auto committed = commit_temp_output(*temp_path, path, replace_existing); !committed) {
-      return std::unexpected{committed.error()};
+      return awj::compat::unexpected{committed.error()};
     }
     temp.release();
     return {};
   } catch (const std::bad_alloc&) {
-    return std::unexpected{"写入输出文件时内存不足。"};
+    return awj::compat::unexpected{awj::message("写入输出文件时内存不足。", "Insufficient memory to write output.")};
   } catch (const std::length_error&) {
-    return std::unexpected{"写入输出文件路径超过运行时限制。"};
+    return awj::compat::unexpected{awj::message("写入输出文件路径超过运行时限制。", "Output path exceeds the runtime limit.")};
   } catch (const std::filesystem::filesystem_error&) {
-    return std::unexpected{"写入输出文件时文件系统访问失败。"};
+    return awj::compat::unexpected{awj::message("写入输出文件时文件系统访问失败。", "Filesystem error writing output.")};
   }
 }
 
-std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& source,
+awj::compat::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& source,
                                                                const fs::path& path,
                                                                bool replace_existing,
-                                                               std::stop_token stop_token = {}) {
+                                                               awj::compat::stop_token stop_token = {}) {
   try {
     if (stop_token.stop_requested()) {
-      return std::unexpected{"任务已取消。"};
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
     }
     std::error_code source_size_error;
     const auto source_size = fs::file_size(source, source_size_error);
     if (source_size_error) {
-      return std::unexpected{std::format("读取 AVIF 直通输入文件大小失败 {}: {}",
+      return awj::compat::unexpected{awj::message_format("读取 AVIF 直通输入文件大小失败 {}: {}",
+        "Could not get AVIF input size for {}: {}",
                                          display_path_for_user(source),
                                          source_size_error.message())};
     }
     if (source_size == 0) {
-      return std::unexpected{std::format("AVIF 直通输入文件为空: {}",
+      return awj::compat::unexpected{awj::message_format("AVIF 直通输入文件为空: {}",
+        "Empty AVIF input: {}",
                                          display_path_for_user(source))};
     }
     if (source_size > encoding_defaults::effective_max_input_file_bytes()) {
-      return std::unexpected{std::format("AVIF 直通输入超过当前输入上限: {}",
+      return awj::compat::unexpected{awj::message_format("AVIF 直通输入超过当前输入上限: {}",
+        "AVIF input exceeds the size limit: {}",
                                          display_path_for_user(source))};
     }
     const auto parent = path.parent_path();
@@ -1444,12 +1416,13 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
     if (!parent.empty()) {
       fs::create_directories(parent, ec);
       if (ec) {
-        return std::unexpected{std::format("无法创建输出目录 {}: {}",
+        return awj::compat::unexpected{awj::message_format("无法创建输出目录 {}: {}",
+        "Could not create output directory {}: {}",
                                            display_path_for_user(parent), ec.message())};
       }
     }
     if (stop_token.stop_requested()) {
-      return std::unexpected{"任务已取消。"};
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
     }
     std::uintmax_t copied_bytes = 0;
     std::optional<fs::path> temp_path;
@@ -1461,14 +1434,16 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
                                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
                                            nullptr);
       if (raw_source == INVALID_HANDLE_VALUE) {
-        return std::unexpected{std::format("无法读取 AVIF 直通输入文件 {}: {}",
+        return awj::compat::unexpected{awj::message_format("无法读取 AVIF 直通输入文件 {}: {}",
+        "Could not open AVIF input {}: {}",
                                            display_path_for_user(source),
                                            win32_error_message(GetLastError()))};
       }
 #else
       const int raw_source = ::open(source.c_str(), O_RDONLY | O_CLOEXEC);
       if (raw_source < 0) {
-        return std::unexpected{std::format("无法读取 AVIF 直通输入文件 {}: {}",
+        return awj::compat::unexpected{awj::message_format("无法读取 AVIF 直通输入文件 {}: {}",
+        "Could not open AVIF input {}: {}",
                                            display_path_for_user(source),
                                            posix_error_message(errno))};
       }
@@ -1493,7 +1468,8 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
           if (output_temp_name_collision(static_cast<int>(error))) {
             continue;
           }
-          return std::unexpected{std::format("无法创建临时输出文件 {}: {}",
+          return awj::compat::unexpected{awj::message_format("无法创建临时输出文件 {}: {}",
+        "Could not create temporary file {}: {}",
                                              display_path_for_user(candidate),
                                              win32_error_message(error))};
         }
@@ -1504,7 +1480,8 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
           if (output_temp_name_collision(error)) {
             continue;
           }
-          return std::unexpected{std::format("无法创建临时输出文件 {}: {}",
+          return awj::compat::unexpected{awj::message_format("无法创建临时输出文件 {}: {}",
+        "Could not create temporary file {}: {}",
                                              display_path_for_user(candidate),
                                              posix_error_message(error))};
         }
@@ -1515,20 +1492,22 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
         break;
       }
       if (!temp_path || !output_file) {
-        return std::unexpected{std::format("无法创建唯一临时输出路径: {}",
+        return awj::compat::unexpected{awj::message_format("无法创建唯一临时输出路径: {}",
+        "Could not create a unique temporary output path: {}",
                                            display_path_for_user(path))};
       }
 
       std::vector<std::byte> buffer(encoding_defaults::output_copy_buffer_bytes);
       while (true) {
         if (stop_token.stop_requested()) {
-          return std::unexpected{"任务已取消。"};
+          return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
         }
 #ifdef _WIN32
         DWORD read = 0;
         if (!ReadFile(source_file.get(), buffer.data(), static_cast<DWORD>(buffer.size()),
                       &read, nullptr)) {
-          return std::unexpected{std::format("读取 AVIF 直通输入文件失败 {}: {}",
+          return awj::compat::unexpected{awj::message_format("读取 AVIF 直通输入文件失败 {}: {}",
+        "Could not read AVIF input {}: {}",
                                              display_path_for_user(source),
                                              win32_error_message(GetLastError()))};
         }
@@ -1538,7 +1517,8 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
           if (errno == EINTR) {
             continue;
           }
-          return std::unexpected{std::format("读取 AVIF 直通输入文件失败 {}: {}",
+          return awj::compat::unexpected{awj::message_format("读取 AVIF 直通输入文件失败 {}: {}",
+        "Could not read AVIF input {}: {}",
                                              display_path_for_user(source),
                                              posix_error_message(errno))};
         }
@@ -1546,8 +1526,10 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
         if (read == 0) {
           break;
         }
-        if (copied_bytes > encoding_defaults::effective_max_input_file_bytes() - static_cast<std::uintmax_t>(read)) {
-          return std::unexpected{std::format("AVIF 直通输入超过当前输入上限: {}",
+        if (!encoding_defaults::byte_sum_fits(copied_bytes, static_cast<std::uintmax_t>(read),
+                                             encoding_defaults::effective_max_input_file_bytes())) {
+          return awj::compat::unexpected{awj::message_format("AVIF 直通输入超过当前输入上限: {}",
+        "AVIF input exceeds the size limit: {}",
                                              display_path_for_user(source))};
         }
         const auto* cursor = reinterpret_cast<const std::uint8_t*>(buffer.data());
@@ -1560,7 +1542,8 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
 #ifdef _WIN32
           DWORD written = 0;
           if (!WriteFile(output_file.get(), cursor, remaining, &written, nullptr)) {
-            return std::unexpected{std::format("写入临时输出文件失败 {}: {}",
+            return awj::compat::unexpected{awj::message_format("写入临时输出文件失败 {}: {}",
+        "Could not write temporary file {}: {}",
                                                display_path_for_user(*temp_path),
                                                win32_error_message(GetLastError()))};
           }
@@ -1570,13 +1553,15 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
             if (errno == EINTR) {
               continue;
             }
-            return std::unexpected{std::format("写入临时输出文件失败 {}: {}",
+            return awj::compat::unexpected{awj::message_format("写入临时输出文件失败 {}: {}",
+        "Could not write temporary file {}: {}",
                                                display_path_for_user(*temp_path),
                                                posix_error_message(errno))};
           }
 #endif
           if (written == 0) {
-            return std::unexpected{std::format("写入临时输出文件失败 {}", display_path_for_user(*temp_path))};
+            return awj::compat::unexpected{awj::message_format("写入临时输出文件失败 {}",
+        "Could not write temporary file {}", display_path_for_user(*temp_path))};
           }
           cursor += written;
           remaining -= written;
@@ -1584,29 +1569,34 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
         copied_bytes += static_cast<std::uintmax_t>(read);
       }
       if (copied_bytes == 0) {
-        return std::unexpected{std::format("AVIF 直通输入文件为空: {}", display_path_for_user(source))};
+        return awj::compat::unexpected{awj::message_format("AVIF 直通输入文件为空: {}",
+        "Empty AVIF input: {}", display_path_for_user(source))};
       }
 #ifdef _WIN32
       if (!FlushFileBuffers(output_file.get())) {
-        return std::unexpected{std::format("刷新临时输出文件失败 {}: {}",
+        return awj::compat::unexpected{awj::message_format("刷新临时输出文件失败 {}: {}",
+        "Could not flush temporary file {}: {}",
                                            display_path_for_user(*temp_path),
                                            win32_error_message(GetLastError()))};
       }
       const HANDLE output_handle = output_file.get();
       if (!CloseHandle(output_handle)) {
-        return std::unexpected{std::format("关闭临时输出文件失败 {}: {}",
+        return awj::compat::unexpected{awj::message_format("关闭临时输出文件失败 {}: {}",
+        "Could not close temporary file {}: {}",
                                            display_path_for_user(*temp_path),
                                            win32_error_message(GetLastError()))};
       }
 #else
       const int output_handle = output_file.get();
       if (::fsync(output_handle) != 0) {
-        return std::unexpected{std::format("刷新临时输出文件失败 {}: {}",
+        return awj::compat::unexpected{awj::message_format("刷新临时输出文件失败 {}: {}",
+        "Could not flush temporary file {}: {}",
                                            display_path_for_user(*temp_path),
                                            posix_error_message(errno))};
       }
       if (::close(output_handle) != 0) {
-        return std::unexpected{std::format("关闭临时输出文件失败 {}: {}",
+        return awj::compat::unexpected{awj::message_format("关闭临时输出文件失败 {}: {}",
+        "Could not close temporary file {}: {}",
                                            display_path_for_user(*temp_path),
                                            posix_error_message(errno))};
       }
@@ -1615,22 +1605,22 @@ std::expected<std::uintmax_t, std::string> copy_file_to_output(const fs::path& s
     }
 
     if (stop_token.stop_requested()) {
-      return std::unexpected{"任务已取消。"};
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
     }
-    if (auto attributes = clear_transient_file_attributes(*temp_path, "临时输出文件"); !attributes) {
-      return std::unexpected{attributes.error()};
+    if (auto attributes = clear_transient_file_attributes(*temp_path, awj::message("临时输出文件", "temporary file")); !attributes) {
+      return awj::compat::unexpected{attributes.error()};
     }
     if (auto committed = commit_temp_output(*temp_path, path, replace_existing); !committed) {
-      return std::unexpected{committed.error()};
+      return awj::compat::unexpected{committed.error()};
     }
     temp->release();
     return copied_bytes;
   } catch (const std::bad_alloc&) {
-    return std::unexpected{"复制输出文件时内存不足。"};
+    return awj::compat::unexpected{awj::message("复制输出文件时内存不足。", "Insufficient memory to copy output.")};
   } catch (const std::length_error&) {
-    return std::unexpected{"复制输出文件路径超过运行时限制。"};
+    return awj::compat::unexpected{awj::message("复制输出文件路径超过运行时限制。", "Copy path exceeds the runtime limit.")};
   } catch (const std::filesystem::filesystem_error&) {
-    return std::unexpected{"复制输出文件时文件系统访问失败。"};
+    return awj::compat::unexpected{awj::message("复制输出文件时文件系统访问失败。", "Filesystem error copying output.")};
   }
 }
 
@@ -1643,35 +1633,26 @@ NativeEncodeSettings settings_from_config(const AppConfig& cfg, ResourcePlan res
                               .bit_depth = cfg.bit_depth,
                               .bit_depth_explicit = cfg.bit_depth.has_value(),
                               .chroma_mode = cfg.chroma_mode,
-                              .avif_color_representation = cfg.avif_color_representation,
+                              .color_representation = cfg.color_representation,
                               .avif_encoder = cfg.avif_encoder,
                               .alpha_policy = cfg.alpha_policy,
                               .requested_chroma_mode = cfg.chroma_mode,
-                              .requested_avif_color_representation =
-                                  cfg.avif_color_representation,
+                              .requested_color_representation =
+                                  cfg.color_representation,
                               .requested_avif_encoder = cfg.avif_encoder,
                               .requested_alpha_policy = cfg.alpha_policy,
                               .requested_bit_depth = cfg.bit_depth,
                               .strip_metadata = cfg.strip_metadata,
                               .visual_quality_fallback = cfg.visual_quality_fallback,
-                              .visual_quality_gpu = cfg.visual_quality_gpu,
                               .jxl_jpeg_lossless_candidate = false,
                               .avif_tune_iq = encoding_defaults::default_avif_tune_iq,
+                              .avif_animation_tune = cfg.avif_animation_tune,
+                              .avif_animation_keyframe = cfg.avif_animation_keyframe,
+                              .avif_layers = cfg.avif_layers,
                               .jpegli_progressive_level = cfg.jpegli_progressive_level,
                               .jpegli_optimize_huffman = cfg.jpegli_optimize_huffman,
-                              .jpegli_xyb = cfg.jpegli_xyb,
-                              .svtav1hdr = SvtAv1HdrSettings{.crf = cfg.svtav1hdr_crf,
-                                                            .preset = cfg.svtav1hdr_preset.value_or(encoding_defaults::default_svtav1hdr_preset),
-                                                            .tune = cfg.svtav1hdr_tune,
-                                                            .keyint = cfg.svtav1hdr_keyint.value_or(encoding_defaults::default_svtav1hdr_keyint),
-                                                            .avif = encoding_defaults::default_svtav1hdr_avif,
-                                                            .params = cfg.svtav1hdr_params,
-                                                            .color_primaries = cfg.color_primaries,
-                                                            .transfer_characteristics = cfg.transfer_characteristics,
-                                                            .matrix_coefficients = cfg.matrix_coefficients,
-                                                            .color_range = cfg.color_range,
-                                                            .mastering_display = cfg.mastering_display,
-                                                            .content_light = cfg.content_light},
+                              .jpegli_xyb = cfg.color_representation == ColorRepresentation::xyb,
+                              .gain_map = cfg.gain_map,
                               .resources = resources};
 }
 
@@ -1723,26 +1704,22 @@ void copy_native_result(const NativeEncodeResult& native, EncodeResult& result) 
   result.color_reason = native.diagnostics.color_reason;
   result.fallback_reason = native.diagnostics.fallback_reason;
   result.used_decoder_fallback = native.diagnostics.used_decoder_fallback;
-  result.visual_quality_gpu_requested = native.diagnostics.visual_quality_gpu_requested;
-  result.visual_quality_gpu_used = native.diagnostics.visual_quality_gpu_used;
-  result.visual_quality_gpu_path = native.diagnostics.visual_quality_gpu_path;
-  result.visual_quality_gpu_fallback_reason = native.diagnostics.visual_quality_gpu_fallback_reason;
   result.visual_quality_search_trace = native.diagnostics.visual_quality_search_trace;
-  result.encoder_experimental = native.diagnostics.encoder_experimental;
   result.encoder_license = native.diagnostics.encoder_license;
   result.integration_mode = native.diagnostics.integration_mode;
-  result.svtav1hdr_helper_path = native.diagnostics.svtav1hdr_helper_path;
-  result.svtav1hdr_crf = native.diagnostics.svtav1hdr_crf;
-  result.svtav1hdr_preset = native.diagnostics.svtav1hdr_preset;
-  result.svtav1hdr_tune = native.diagnostics.svtav1hdr_tune;
-  result.svtav1hdr_keyint = native.diagnostics.svtav1hdr_keyint;
-  result.svtav1hdr_hdr_metadata = native.diagnostics.svtav1hdr_hdr_metadata;
-  result.svtav1hdr_note = native.diagnostics.svtav1hdr_note;
   result.speed_parameter_kind = has_speed_mapping ? native.diagnostics.speed_mapping.codec_key : std::string{};
   result.applied_speed = has_speed_mapping ? native.diagnostics.speed_mapping.codec_value : -1;
   result.encoder_threads = native.diagnostics.encoder_threads;
+  result.avif_layer_count = native.diagnostics.avif_layer_count;
+  result.avif_layer_trace = native.diagnostics.avif_layer_trace;
   result.memory_budget_bytes = native.diagnostics.memory_budget_bytes;
+  result.rendition = native.diagnostics.rendition;
+  result.gain_map_compute_seconds = native.diagnostics.timing.gain_map_compute_seconds;
+  result.gain_map_compute_workers = native.diagnostics.timing.gain_map_compute_workers;
+  result.color_convert_seconds = native.diagnostics.timing.color_convert_seconds;
   result.decode_seconds = native.diagnostics.timing.decode_seconds;
+  result.resize_seconds = native.diagnostics.timing.resize_seconds;
+  result.resize_workers = native.diagnostics.timing.resize_workers;
   result.prepare_seconds = native.diagnostics.timing.prepare_seconds;
   result.encode_seconds = native.diagnostics.timing.encode_seconds;
   result.avif_rgb_to_yuv_seconds =
@@ -1763,7 +1740,6 @@ void copy_native_result(const NativeEncodeResult& native, EncodeResult& result) 
   result.visual_quality_metric_seconds = native.diagnostics.timing.visual_quality_metric_seconds;
   result.visual_quality_candidate_count = native.diagnostics.timing.visual_quality_candidate_count;
   result.visual_quality_decode_memory_fallback_count = native.diagnostics.timing.visual_quality_decode_memory_fallback_count;
-  result.visual_quality_gpu_fallback_count = native.diagnostics.timing.visual_quality_gpu_fallback_count;
   if (native.visual_score) {
     result.visual_score = native.visual_score->visual_score;
     result.gmsd_quality_score = native.visual_score->gmsd_quality_score;
@@ -1775,7 +1751,7 @@ void copy_native_result(const NativeEncodeResult& native, EncodeResult& result) 
   result.msssim_weight = MSSSIM_WEIGHT;
   const auto format_name = result.output_format.empty() ? std::string{"native"}
                                                         : result.output_format;
-  result.command = std::format("native:{}:{}:{} q{} speed={}",
+  result.command = awj::compat::format("native:{}:{}:{} q{} speed={}",
                                format_name,
                                result.decoder_id,
                                native.diagnostics.encoder_id,
@@ -1784,9 +1760,9 @@ void copy_native_result(const NativeEncodeResult& native, EncodeResult& result) 
                                    ? std::to_string(native.diagnostics.speed_mapping.user_speed)
                                    : std::string{"n/a"});
   if (native.diagnostics.encoder_id == "jpegli") {
-    result.command += std::format(" chroma={} bit-depth={} progressive={} huffman={} xyb={}",
+    result.command += awj::compat::format(" chroma={} bit-depth={} progressive={} huffman={} xyb={}",
                                   result.applied_chroma.empty() ? "auto" : result.applied_chroma,
-                                  result.applied_bit_depth ? std::format("{}", *result.applied_bit_depth) : std::string{"8"},
+                                  result.applied_bit_depth ? awj::compat::format("{}", *result.applied_bit_depth) : std::string{"8"},
                                   native.diagnostics.jpegli_progressive_level,
                                   native.diagnostics.jpegli_optimize_huffman ? "optimized" : "fixed",
                                   native.diagnostics.jpegli_xyb ? "on" : "off");
@@ -1797,12 +1773,12 @@ void copy_settings_diagnostics(const NativeEncodeSettings& settings, EncodeResul
 
 void populate_avif_passthrough_diagnostics(const ImageBuffer& image,
                                            AvifEncoderMode requested_encoder,
-                                           AvifColorRepresentation requested_representation,
+                                           ColorRepresentation requested_representation,
                                            EncodeResult& result) {
   NativeEncodeSettings settings{};
   settings.requested_avif_encoder = requested_encoder;
-  settings.requested_avif_color_representation = requested_representation;
-  settings.avif_color_representation = AvifColorRepresentation::yuv;
+  settings.requested_color_representation = requested_representation;
+  settings.color_representation = ColorRepresentation::yuv;
   settings.requested_chroma_mode = ChromaMode::auto_keep;
   settings.chroma_mode = native_backend_detail::lossless_source_chroma(image);
   settings.requested_alpha_policy = AlphaModePolicy::automatic;
@@ -1819,18 +1795,18 @@ void populate_avif_passthrough_diagnostics(const ImageBuffer& image,
   settings.applied_transfer_characteristics = settings.source_transfer_characteristics;
   settings.applied_matrix_coefficients = settings.source_matrix_coefficients;
   settings.applied_color_range = settings.source_color_range;
-  settings.chroma_reason = "无损直通复制 AVIF 码流 chroma";
-  settings.bit_depth_reason = "无损直通复制 AVIF 码流 bit-depth";
+  settings.chroma_reason = awj::message("无损直通复制 AVIF 码流 chroma", "AVIF passthrough retains chroma");
+  settings.bit_depth_reason = awj::message("无损直通复制 AVIF 码流 bit-depth", "AVIF passthrough retains bit depth");
   settings.alpha_policy_name = alpha_mode_policy_name(settings.requested_alpha_policy);
   settings.encoder_supports_alpha = true;
   settings.applied_alpha = settings.source_has_alpha_channel ? "kept" : "none";
-  settings.alpha_reason = "无损直通复制 AVIF 码流 alpha";
+  settings.alpha_reason = awj::message("无损直通复制 AVIF 码流 alpha", "AVIF passthrough retains alpha");
   settings.color_metadata_source = settings.source_has_icc
                                        ? "source-icc"
                                        : (settings.color_metadata_source.empty()
                                               ? "avif-passthrough"
                                               : settings.color_metadata_source);
-  settings.color_reason = "无损直通复制 AVIF 码流元数据";
+  settings.color_reason = awj::message("无损直通复制 AVIF 码流元数据", "AVIF passthrough retains metadata");
   copy_settings_diagnostics(settings, result);
   result.encoder_id = "avif-passthrough";
   result.requested_encoder_id = avif_encoder_mode_name(requested_encoder);
@@ -1880,13 +1856,42 @@ void copy_settings_diagnostics(const NativeEncodeSettings& settings, EncodeResul
   result.color_metadata_source = diagnostics.color_metadata_source;
   result.color_reason = diagnostics.color_reason;
   result.fallback_reason = settings.encoder_fallback_reason;
-  result.visual_quality_gpu_requested = diagnostics.visual_quality_gpu_requested;
-  result.visual_quality_gpu_used = diagnostics.visual_quality_gpu_used;
-  result.visual_quality_gpu_path = diagnostics.visual_quality_gpu_path;
-  result.visual_quality_gpu_fallback_reason = diagnostics.visual_quality_gpu_fallback_reason;
   result.speed = settings.speed;
-  result.encoder_threads = settings.resources.encoder_threads_per_file;
+  // 这里只拷贝准备阶段配置。实际线程数由已启动编码器的结果填写。
+  result.encoder_threads = 0;
   result.memory_budget_bytes = settings.resources.memory_limit_bytes;
+  result.rendition = settings.rendition;
+}
+
+// 原输入的已确认事实与后续工作像素、编码器准备参数分开，失败也不能丢失。
+void copy_decode_diagnostics(const DecodeDiagnostics& diagnostics, EncodeResult& result) {
+  if (!diagnostics.decoder_id.empty()) result.decoder_id = diagnostics.decoder_id;
+  result.decode_stage = diagnostics.stage;
+  result.source_metadata_available = diagnostics.source_info.has_value();
+  result.base_decode_seconds = diagnostics.timing.base_decode_seconds;
+  result.auxiliary_decode_seconds = diagnostics.timing.auxiliary_decode_seconds;
+  result.gain_map_render_seconds = diagnostics.timing.gain_map_render_seconds;
+  result.gain_map_render_workers = diagnostics.timing.gain_map_render_workers;
+  result.heif_tile_parallelism = diagnostics.heif_tile_workers;
+  result.heif_codec_thread_budget = diagnostics.heif_codec_threads;
+  if (!diagnostics.source_info) return;
+  const auto& source = *diagnostics.source_info;
+  result.source_chroma = chroma_name_from_pixel_format(source.pixel_format);
+  result.source_bit_depth = source.bit_depth > 0 ? std::optional<int>{source.bit_depth} : std::nullopt;
+  result.source_color_primaries = source.color_primaries;
+  result.source_transfer_characteristics = source.transfer_characteristics;
+  result.source_matrix_coefficients = source.matrix_coefficients;
+  result.source_color_range = source.color_range;
+  result.source_has_icc = diagnostics.source_has_icc;
+  result.source_has_hdr_metadata = source.has_hdr_metadata;
+  result.source_has_alpha_channel = diagnostics.source_has_alpha_channel;
+  result.source_alpha_mode = alpha_mode_name(diagnostics.source_alpha_mode);
+  if (!source.color_metadata_source.empty()) result.color_metadata_source = source.color_metadata_source;
+  if (result.ok && diagnostics.icc_normalized_to_cicp) {
+    if (result.applied_icc == "none" || result.applied_icc == "stripped")
+      result.applied_icc = "normalized-to-cicp";
+    result.color_reason = awj::message("源 ICC 已按数学等价 CICP 规范化，保留 Gain Map 原运算空间；", "Source ICC normalized to equivalent CICP, gain map working space retained. ") + result.color_reason;
+  }
 }
 
 }  // namespace native_backend_detail
@@ -1898,28 +1903,172 @@ class NativeBackend final {
   };
 
  public:
-  NativeBackend(const AppConfig& cfg, FileLogger& logger, ResourcePlan resources)
-      : cfg_{cfg}, logger_{logger}, resources_{resources} {}
+  // 同步阶段边界申请额度；0 归还额度，返回值为实际授权而非观测到的忙核数。
+  using CpuBudgetCallback = std::function<int(int)>;
+
+  NativeBackend(const AppConfig& cfg, FileLogger& logger, ResourcePlan resources,
+                std::function<bool(std::uint64_t)> memory_reservation = {},
+                CpuBudgetCallback cpu_budget = {})
+      : cfg_{cfg}, logger_{logger}, resources_{normalize_memory_policy_resources(cfg, resources)},
+        reserve_memory_{cfg.unlock_memory_limit ? std::function<bool(std::uint64_t)>{} : std::move(memory_reservation)},
+        cpu_budget_{std::move(cpu_budget)}, memory_policy_{operation_memory_policy(cfg)} {
+    const auto checked = checked_memory_policy_resources(cfg, resources_);
+    if (checked) resources_ = *checked;
+    else resource_plan_error_ = checked.error();
+    resources_.encoder_threads_per_file = per_file_thread_budget(resources_);
+  }
 
   EncodeResult encode(const ImageFile& image,
-                      std::stop_token stop_token = {}) const {
-    return encode_with_requested_file_times(image, EncodeOverrides{}, stop_token);
+                      awj::compat::stop_token stop_token = {}) const {
+    if (!cpu_budget_) return encode_with_requested_file_times(image, EncodeOverrides{}, stop_token);
+    // 阶段快照只属于本次同步操作，不修改可被其他调用方复用的 backend。
+    auto operation = *this;
+    return operation.encode_with_requested_file_times(image, EncodeOverrides{}, stop_token);
   }
 
   EncodeResult encode_avif_grid(const ImageFile& image,
                                 GridPlan plan,
-                                std::stop_token stop_token = {}) const {
+                                awj::compat::stop_token stop_token = {}) const {
     EncodeOverrides overrides{};
     overrides.avif_encoder = AvifEncoderMode::aom;
     overrides.avif_grid_plan = std::move(plan);
-    return encode_with_requested_file_times(image, std::move(overrides), stop_token);
+    if (!cpu_budget_) return encode_with_requested_file_times(image, std::move(overrides), stop_token);
+    auto operation = *this;
+    return operation.encode_with_requested_file_times(image, std::move(overrides), stop_token);
   }
 
-  EncodeResult encode_avif_zenrav1e(const ImageFile& image,
-                                    std::stop_token stop_token = {}) const {
-    EncodeOverrides overrides{};
-    overrides.avif_encoder = AvifEncoderMode::zenrav1e;
-    return encode_with_requested_file_times(image, std::move(overrides), stop_token);
+  // 内存入口只复用参数决策和编码；不扫描文件、不初始化文件结果、不写出。
+  awj::compat::expected<NativeEncodeResult, std::string> encode_memory(
+      ImageDecodeResult decoded, awj::compat::stop_token stop_token = {}) const {
+    if (!cpu_budget_) return encode_memory_operation(std::move(decoded), stop_token);
+    auto operation = *this;
+    return operation.encode_memory_operation(std::move(decoded), stop_token);
+  }
+
+  awj::compat::expected<NativeEncodeResult, std::string> encode_animation_memory(
+      std::unique_ptr<AnimationReader> reader, std::uint64_t compressed_bytes,
+      awj::compat::stop_token stop_token) const {
+    if (!memory_policy_) return awj::compat::unexpected{memory_policy_.error()};
+    if (resource_plan_error_) return awj::compat::unexpected{*resource_plan_error_};
+    const encoding_defaults::ScopedMemoryPolicy memory_scope{*memory_policy_};
+    auto operation = *this;
+    if (stop_token.stop_requested() || operation.refresh_cpu_budget() < 1)
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
+    const ImageFile source{.bytes = compressed_bytes};
+    EncodeResult result{.output_path = fs::path{std::wstring{L"memory"} + output_extension_for(cfg_)}};
+    auto encoded = operation.encode_opened_animation(std::move(reader), source, result, {}, stop_token);
+    if (!encoded) return awj::compat::unexpected{encoded.error()};
+    return std::move(encoded->encoded);
+  }
+
+ private:
+  struct EncodedAnimation {
+    NativeEncodeResult encoded;
+    std::string decoder_id;
+    bool zero_delay_adjusted;
+    bool multiple_frames;
+    int speed;
+  };
+
+  awj::compat::expected<EncodedAnimation, std::string> encode_opened_animation(
+      std::unique_ptr<AnimationReader> opened, const ImageFile& image, EncodeResult& result,
+      const EncodeOverrides& overrides, awj::compat::stop_token stop_token) const {
+    // Reader/序列编码器会跨帧保留线程配置，整段同步生命周期固定已授权额度。
+    if (cpu_budget_) cpu_pinned_ = true;
+    const auto frame_count = opened->info().durations.size();
+    if (cfg_.avif_layers.enabled() && frame_count > 1)
+      return awj::compat::unexpected{awj::message("AVIF 渐进式仅支持静态图，不能与多帧动画组合。", "Progressive AVIF requires a still image.")};
+    if (cfg_.visual_quality && *cfg_.visual_quality < 100 && frame_count > 1) {
+      return awj::compat::unexpected{awj::message("动画输出暂不支持视觉质量搜索；请使用编码质量预设。动画不会降为单图。", "Visual quality search does not support animation. Set ordinary quality.")};
+    }
+    auto reader = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+      return native_backend_detail::GeometryAnimationReader{std::move(opened), cfg_, resources_, result, reserve_memory_};
+    }();
+    result.decode_stage = "animation.decode";
+    auto next = reader.next(stop_token);
+    if (!next || !*next) {
+      return awj::compat::unexpected{next ? awj::message("动画不包含帧。", "Animation contains no frames.") : next.error()};
+    }
+    ImageDecodeResult first{};
+    auto prepared = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+      first = ImageDecodeResult{.image = reader.frame(), .decoder_id = reader.info().decoder_id};
+      return prepare_encoding(image, first, {});
+    }();
+    // 单帧使用普通编码；多帧也先按真实首帧计划取得预约，再释放借用副本。
+    if (!prepared) return awj::compat::unexpected{prepared.error().message};
+    const auto admitted = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+      return admit_encoding_memory(result, first, prepared->settings, image.bytes, reader.memory_usage_bytes());
+    }();
+    if (!admitted) return awj::compat::unexpected{result.message};
+    if (frame_count > 1) first.image.planes.clear();
+    reader.bind_encoding_memory(prepared->settings);
+    if (prepared->settings.avif_grid_plan || overrides.avif_grid_plan)
+      return awj::compat::unexpected{awj::message("动画 AVIF 不能使用静态 Grid；请通过尺寸限制缩小画布。", "Animated AVIF cannot use a still image grid. Reduce the canvas dimensions.")};
+    if (cfg_.frame_progress) {
+      prepared->settings.frame_progress = [&](std::size_t completed, std::size_t total) {
+        cfg_.frame_progress(image.index, completed, total);
+      };
+    }
+    auto encoded = [&] {
+      auto timer = reader.time_encode(result.encode_seconds);
+      return frame_count == 1
+          ? execute_encode(first, prepared->encoder.get(), prepared->settings, result.output_path, stop_token,
+              result, image.bytes, reader.memory_usage_bytes())
+          : cfg_.output_format == OutputFormat::webp
+              ? encode_webp_animation(reader, prepared->settings, stop_token)
+              : encode_avif_animation(reader, prepared->settings, stop_token);
+    }();
+    if (!encoded) return awj::compat::unexpected{encoded.error()};
+    if (frame_count > 1) {
+      // 编码外层墙钟包含同步 next()；只发布排除嵌套读取后的 encode 区间，避免重复计帧。
+      encoded->diagnostics.timing.encode_seconds = result.encode_seconds;
+    }
+    if (frame_count == 1 && prepared->settings.frame_progress)
+      prepared->settings.frame_progress(1, 1);
+    return EncodedAnimation{std::move(*encoded), std::move(first.decoder_id), reader.info().zero_delay_adjusted,
+        frame_count > 1, prepared->settings.speed};
+  }
+
+  awj::compat::expected<NativeEncodeResult, std::string> encode_memory_operation(
+      ImageDecodeResult decoded, awj::compat::stop_token stop_token) const {
+    if (!memory_policy_) return awj::compat::unexpected{memory_policy_.error()};
+    if (resource_plan_error_) return awj::compat::unexpected{*resource_plan_error_};
+    const encoding_defaults::ScopedMemoryPolicy memory_scope{*memory_policy_};
+    if (stop_token.stop_requested() || refresh_cpu_budget() < 1)
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
+    // 像素已经解码；decode/write 保持未知，不伪造为 0。
+    EncodeResult memory_result{};
+    {
+      native_backend_detail::ScopedStageTimer timer{memory_result.prepare_seconds};
+      if (auto selected = native_backend_detail::select_output_rendition(decoded, cfg_, stop_token); !selected)
+        return awj::compat::unexpected{selected.error()};
+    }
+    if (auto limited = native_backend_detail::apply_image_size_limit(decoded, cfg_, stop_token, resources_, memory_result, reserve_memory_); !limited)
+      return awj::compat::unexpected{limited.error()};
+    if (auto pair = native_backend_detail::ensure_gain_map_pair(decoded, cfg_, stop_token, resources_); !pair)
+      return awj::compat::unexpected{pair.error()};
+    const ImageFile source{};
+    auto prepared = [&] {
+      native_backend_detail::ScopedStageTimer timer{memory_result.prepare_seconds};
+      return prepare_encoding(source, decoded, {});
+    }();
+    if (!prepared) return awj::compat::unexpected{prepared.error().message};
+    {
+      native_backend_detail::ScopedStageTimer timer{memory_result.prepare_seconds};
+      if (!admit_encoding_memory(memory_result, decoded, prepared->settings, 0))
+        return awj::compat::unexpected{memory_result.message};
+    }
+    // 路径形参在候选搜索中仅用作输出码流的格式提示，不是输入或候选文件。
+    const auto format_hint = fs::path{std::wstring{L"memory"} + output_extension_for(cfg_)};
+    auto encoded = [&] {
+      native_backend_detail::ScopedStageTimer timer{memory_result.encode_seconds};
+      return execute_encode(decoded, prepared->encoder.get(), prepared->settings, format_hint, stop_token, memory_result, 0);
+    }();
+    if (encoded) native_backend_detail::merge_stage_timing(*encoded, memory_result);
+    return encoded;
   }
 
  private:
@@ -1941,15 +2090,15 @@ class NativeBackend final {
     NativeEncodeSettings settings{};
   };
 
-  static std::unexpected<PrepareError> prepare_failed(std::string message,
+  static awj::compat::unexpected<PrepareError> prepare_failed(std::string message,
                                                        const NativeEncodeSettings& settings) {
-    return std::unexpected{PrepareError{.message = std::move(message), .settings = settings}};
+    return awj::compat::unexpected{PrepareError{.message = std::move(message), .settings = settings}};
   }
 
   [[nodiscard]] EncodeResult initialize_result(const ImageFile& image) const {
     const auto planned_output_path = output_path_for(cfg_, image);
     auto output_path = image.output_path_resolved
-                           ? std::expected<fs::path, std::string>{planned_output_path}
+                           ? awj::compat::expected<fs::path, std::string>{planned_output_path}
                            : resolve_collision_output_path(
                                  planned_output_path, cfg_.collision_mode, nullptr,
                                  output_extension_for(cfg_));
@@ -1982,16 +2131,22 @@ class NativeBackend final {
 
   static void mark_failed(EncodeResult& result, std::string message) {
     result.processed = true;
+    result.ok = false;
+    result.skipped = false;
+    result.resize_workers = 0;
     result.message = std::move(message);
   }
 
-  static bool cancel_if_requested(EncodeResult& result, std::stop_token stop_token) {
+  static bool cancel_if_requested(EncodeResult& result, awj::compat::stop_token stop_token) {
     if (!stop_token.stop_requested()) {
       return false;
     }
     result.canceled = true;
     result.processed = true;
-    result.message = "任务已取消。";
+    result.ok = false;
+    result.skipped = false;
+    result.resize_workers = 0;
+    result.message = awj::message("任务已取消。", "Canceled.");
     return true;
   }
 
@@ -2001,9 +2156,9 @@ class NativeBackend final {
     }
     result.message = result.message.empty() || result.message == "OK"
                          ? std::move(warning)
-                         : std::format("{}；{}", result.message, warning);
+                         : awj::compat::format("{}；{}", result.message, warning);
     try {
-      logger_.warn(std::format("native encode warning: item={:04} {}",
+      logger_.warn(awj::compat::format("native encode warning: item={:04} {}",
                                result.index + 1, result.message));
     } catch (...) {
     }
@@ -2011,7 +2166,10 @@ class NativeBackend final {
 
   EncodeResult encode_with_requested_file_times(
       const ImageFile& image, EncodeOverrides overrides,
-      std::stop_token stop_token) const {
+      awj::compat::stop_token stop_token) const {
+    if (!memory_policy_) return failed_encode_result(image, memory_policy_.error());
+    if (resource_plan_error_) return failed_encode_result(image, *resource_plan_error_);
+    const encoding_defaults::ScopedMemoryPolicy memory_scope{*memory_policy_};
 #ifdef _WIN32
     const bool preserve_any_time = cfg_.preserve_creation_time ||
                                    cfg_.preserve_modification_time ||
@@ -2023,7 +2181,8 @@ class NativeBackend final {
       if (captured) {
         source_times = *captured;
       } else {
-        time_warning = std::format("保留文件时间失败：{}", captured.error());
+        time_warning = awj::message_format("保留文件时间失败：{}",
+        "Could not preserve file timestamps: {}", captured.error());
       }
     }
     auto result = encode_with_overrides(image, std::move(overrides), stop_token);
@@ -2039,7 +2198,8 @@ class NativeBackend final {
             cfg_.preserve_modification_time, cfg_.preserve_access_time);
         !applied) {
       append_success_warning(result,
-                             std::format("保留文件时间失败：{}", applied.error()));
+                             awj::message_format("保留文件时间失败：{}",
+        "Could not preserve file timestamps: {}", applied.error()));
     }
     return result;
 #else
@@ -2049,19 +2209,24 @@ class NativeBackend final {
 
   [[nodiscard]] std::optional<EncodeResult> try_avif_lossless_passthrough(
       const ImageFile& image,
-      const EncodeResult& base_result,
+      EncodeResult& result,
       EncodeStartedAt started,
-      std::stop_token stop_token) const {
+      awj::compat::stop_token stop_token) const {
     if (!native_backend_detail::avif_lossless_passthrough_allowed(cfg_, image.path)) {
       return std::nullopt;
     }
 
-    auto result = base_result;
-    auto container_info = parse_avif_container_info(image.path);
+    auto container_info = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.decode_seconds};
+      return parse_avif_container_info(image.path);
+    }();
     if (!container_info) {
       return std::nullopt;
     }
-    if (!container_info->source_info ||
+    if (limited_dimensions(container_info->width, container_info->height, cfg_)) {
+      return std::nullopt;
+    }
+    if (!container_info->source_info || container_info->source_info->bit_depth < 10 ||
         (container_info->source_info->pixel_format != PixelFormat::yuv420 &&
          container_info->source_info->pixel_format != PixelFormat::yuv422 &&
          container_info->source_info->pixel_format != PixelFormat::yuv444) ||
@@ -2072,11 +2237,16 @@ class NativeBackend final {
     if (cancel_if_requested(result, stop_token)) {
       return result;
     }
-    const auto write_started = native_backend_detail::Clock::now();
-    auto copied = native_backend_detail::copy_file_to_output(
-        image.path, result.output_path, cfg_.collision_mode == CollisionMode::overwrite,
-        stop_token);
-    result.write_seconds = native_backend_detail::elapsed_seconds(write_started);
+    result.decode_stage = "avif.parse";
+    result.resize_seconds = 0.0;
+    result.resize_workers = 0;
+    result.encode_seconds = 0.0;  // Confirmed bitstream copy; no encoder was run.
+    if (!admit_output_cpu(result)) return result;
+    auto copied = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.write_seconds};
+      return native_backend_detail::copy_file_to_output(
+          image.path, result.output_path, cfg_.collision_mode == CollisionMode::overwrite, stop_token);
+    }();
     if (!copied) {
       if (stop_token.stop_requested()) {
         cancel_if_requested(result, stop_token);
@@ -2090,10 +2260,13 @@ class NativeBackend final {
     result.final_encoder_quality = 100;
     result.search_attempt_count = 1;
     result.lossless = true;
-    native_backend_detail::populate_avif_passthrough_diagnostics(*container_info,
-                                                                 cfg_.avif_encoder,
-                                                                 cfg_.avif_color_representation,
-                                                                 result);
+    {
+      native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+      native_backend_detail::populate_avif_passthrough_diagnostics(*container_info,
+                                                                   cfg_.avif_encoder,
+                                                                   cfg_.color_representation,
+                                                                   result);
+    }
     result.decoder_id = "libavif-parse";
     result.encoder_id = "avif-passthrough";
     result.integration_mode = "avif-lossless-passthrough";
@@ -2106,7 +2279,7 @@ class NativeBackend final {
     result.ok = true;
     result.message = "OK";
     native_backend_detail::log_info_noexcept(logger_, [&] {
-      return std::format("native avif lossless passthrough ok: item={:04}",
+      return awj::compat::format("native avif lossless passthrough ok: item={:04}",
                          result.index + 1);
     });
     return result;
@@ -2114,64 +2287,92 @@ class NativeBackend final {
 
   [[nodiscard]] std::optional<EncodeResult> try_jxl_jpeg_bitstream_transcode(
       const ImageFile& image,
-      const EncodeResult& base_result,
+      EncodeResult& result,
       EncodeStartedAt started,
-      std::stop_token stop_token) const {
+      awj::compat::stop_token stop_token) const {
     if (!native_backend_detail::jxl_jpeg_bitstream_transcode_allowed(cfg_, image.path)) {
       return std::nullopt;
     }
 
-    auto result = base_result;
-    result.decoder_id = "jpeg-bitstream";
-    result.encoder_id = "libjxl";
-    result.integration_mode = "jxl-jpeg-bitstream-transcode";
-    result.final_encoder_quality = 100;
-    result.lossless = true;
-    result.encoder_threads = resources_.encoder_threads_per_file;
-    result.memory_budget_bytes = resources_.memory_limit_bytes;
-
-    auto settings = native_backend_detail::settings_from_config(cfg_, resources_);
-    settings.jxl_jpeg_lossless_candidate = true;
-
-    auto bytes = decoder_common::read_file_bytes(image.path, "JPEG");
+    auto bytes = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.decode_seconds};
+      return decoder_common::read_file_bytes(image.path, "JPEG");
+    }();
     if (!bytes) {
-      mark_failed(result, redact_path_for_user(bytes.error(), image.path));
-      return result;
+      return std::nullopt;
     }
-    if (native_backend_detail::inspect_jpeg_bitstream_source(*bytes).has_mpf) {
+    const auto source = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.decode_seconds};
+      return native_backend_detail::inspect_jpeg_bitstream_source(*bytes);
+    }();
+    if (source.has_mpf || source.width == 0 || source.height == 0 ||
+        limited_dimensions(source.width, source.height, cfg_)) {
+      return std::nullopt;
+    }
+    // HDR 和损坏的增益图必须经过常规解码入口，不能用 JPEG 位流转码绕过 ISO 校验。
+    const auto gain_map = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.decode_seconds};
+      return probe_jpeg_gain_map_dimensions(std::span<const std::byte>{*bytes}, stop_token);
+    }();
+    if (!gain_map || gain_map->has_value()) {
       return std::nullopt;
     }
     if (cancel_if_requested(result, stop_token)) {
       return result;
     }
 
-    native_backend_detail::populate_jxl_jpeg_bitstream_source_diagnostics(
-        settings, std::span<const std::byte>{*bytes}, cfg_);
+    result.decoder_id = "jpeg-bitstream";
+    result.decode_stage = "jpeg.bitstream";
+    result.encoder_id = "libjxl";
+    result.integration_mode = "jxl-jpeg-bitstream-transcode";
+    result.final_encoder_quality = 100;
+    result.lossless = true;
+    result.encoder_threads = 0;
+    result.memory_budget_bytes = resources_.memory_limit_bytes;
+    result.resize_seconds = 0.0;
+    result.resize_workers = 0;
+    if (refresh_cpu_budget() < 1) {
+      cancel_if_requested(result, stop_token);
+      return result;
+    }
+    auto settings = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+      auto settings = native_backend_detail::settings_from_config(cfg_, resources_);
+      settings.jxl_jpeg_lossless_candidate = true;
+      native_backend_detail::populate_jxl_jpeg_bitstream_source_diagnostics(
+          settings, std::span<const std::byte>{*bytes}, cfg_);
+      return settings;
+    }();
 
     auto encoder = JXLImageEncoder{};
-    const auto encode_started = native_backend_detail::Clock::now();
-    auto encoded = encoder.encode_jpeg_bitstream(std::span<const std::byte>{*bytes},
-                                                 settings, stop_token);
-    result.encode_seconds = native_backend_detail::elapsed_seconds(encode_started);
+    auto encoded = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.encode_seconds};
+      return encoder.encode_jpeg_bitstream(std::span<const std::byte>{*bytes}, settings, stop_token);
+    }();
     if (!encoded) {
       if (stop_token.stop_requested()) {
         cancel_if_requested(result, stop_token);
-      } else {
-        mark_failed(result, encoded.error());
+        return result;
       }
-      return result;
+      native_backend_detail::log_info_noexcept(logger_, [&] {
+        return awj::compat::format("native jpeg bitstream transcode unavailable, fallback to pixels: item={:04}",
+                           result.index + 1);
+      });
+      return std::nullopt;
     }
 
     if (cancel_if_requested(result, stop_token)) {
       return result;
     }
 
-    const auto write_started = native_backend_detail::Clock::now();
-    if (auto written = native_backend_detail::write_output_bytes(
-            result.output_path, std::span<const std::byte>{encoded->encoded.bytes},
-            cfg_.collision_mode == CollisionMode::overwrite, stop_token);
-        !written) {
-      result.write_seconds = native_backend_detail::elapsed_seconds(write_started);
+    if (!admit_output_cpu(result)) return result;
+    auto written = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.write_seconds};
+      return native_backend_detail::write_output_bytes(
+          result.output_path, std::span<const std::byte>{encoded->encoded.bytes},
+          cfg_.collision_mode == CollisionMode::overwrite, stop_token);
+    }();
+    if (!written) {
       if (stop_token.stop_requested()) {
         cancel_if_requested(result, stop_token);
       } else {
@@ -2179,10 +2380,9 @@ class NativeBackend final {
       }
       return result;
     }
-    result.write_seconds = native_backend_detail::elapsed_seconds(write_started);
 
     encoded->diagnostics.timing.encode_seconds = result.encode_seconds;
-    encoded->diagnostics.timing.write_seconds = result.write_seconds;
+    native_backend_detail::merge_stage_timing(*encoded, result);
     native_backend_detail::copy_native_result(*encoded, result);
     const auto finished = std::chrono::steady_clock::now();
     result.seconds = std::chrono::duration<double>(finished - started).count();
@@ -2190,41 +2390,54 @@ class NativeBackend final {
     result.ok = true;
     result.message = "OK";
     native_backend_detail::log_info_noexcept(logger_, [&] {
-      return std::format("native jpeg bitstream transcode ok: item={:04}",
+      return awj::compat::format("native jpeg bitstream transcode ok: item={:04}",
                          result.index + 1);
     });
     return result;
   }
 
-  [[nodiscard]] std::expected<DecodedInput, std::string> decode_input(
-      const ImageFile& image) const {
+  [[nodiscard]] awj::compat::expected<DecodedInput, std::string> decode_input(
+      const ImageFile& image, awj::compat::stop_token stop_token, DecodeDiagnostics& diagnostics) const {
     auto decoded = decode_image_for_path(
         image.path,
         DecoderRegistryOptions{.allow_wic_fallback = cfg_.allow_wic_fallback,
-                               .decode_threads = resources_.encoder_threads_per_file});
+                               .decode_threads = per_file_thread_budget(resources_),
+                               .stop_token = stop_token,
+                               .native_pixels = !cfg_.visual_quality,
+                               .gain_map_mode = gain_map_mode_for_output(cfg_.output_format, cfg_.gain_map),
+                               .diagnostics = &diagnostics});
     if (!decoded) {
-      return std::unexpected{redact_path_for_user(decoded.error(), image.path)};
+      return awj::compat::unexpected{redact_path_for_user(decoded.error(), image.path)};
     }
 
     const bool decoder_used_fallback = decoded->used_fallback;
-    if (auto limited = native_backend_detail::apply_image_size_limit(*decoded, cfg_); !limited) {
-      return std::unexpected{limited.error()};
-    }
     return DecodedInput{.decoded = std::move(*decoded),
                         .decoder_used_fallback = decoder_used_fallback};
   }
 
-  [[nodiscard]] std::expected<PreparedEncoding, PrepareError> prepare_encoding(
+  [[nodiscard]] awj::compat::expected<PreparedEncoding, PrepareError> prepare_encoding(
       const ImageFile& image,
       const ImageDecodeResult& decoded,
       EncodeOverrides overrides) const {
     PreparedEncoding prepared{};
     prepared.settings = native_backend_detail::settings_from_config(cfg_, resources_);
+    // decoded_input 在同步编码及所有已 join 的候选搜索结束前拥有两端图像。
+    prepared.settings.gain_map_alternative = decoded.gain_map_alternative ? &*decoded.gain_map_alternative : nullptr;
+    const auto hdr_signal = hdr::has_explicit_hdr_signal(decoded.image);
+    if (!hdr_signal) return prepare_failed(hdr_signal.error(), prepared.settings);
+    const auto depth = resolve_rendition_bit_depth(cfg_.output_format, decoded.image, *hdr_signal, cfg_.bit_depth);
+    if (!depth) return prepare_failed(depth.error(), prepared.settings);
+    prepared.settings.bit_depth = *depth;
+    native_backend_detail::populate_rendition_diagnostics(prepared.settings, decoded.image, *hdr_signal);
     const auto requested_avif_encoder = overrides.avif_encoder.value_or(cfg_.avif_encoder);
     prepared.settings.requested_avif_encoder = requested_avif_encoder;
     prepared.settings.requested_chroma_mode = cfg_.chroma_mode;
-    prepared.settings.requested_avif_color_representation =
-        cfg_.avif_color_representation;
+    prepared.settings.requested_color_representation = cfg_.color_representation == ColorRepresentation::automatic
+        ? default_color(cfg_.output_format) : cfg_.color_representation;
+    prepared.settings.color_representation =
+        native_backend_detail::effective_color_representation(cfg_, decoded.image);
+    prepared.settings.jpegli_xyb = cfg_.output_format == OutputFormat::jpg &&
+        prepared.settings.color_representation == ColorRepresentation::xyb;
     prepared.settings.requested_alpha_policy = cfg_.alpha_policy;
     prepared.settings.requested_bit_depth = cfg_.bit_depth;
     if (overrides.avif_grid_plan) {
@@ -2239,20 +2452,33 @@ class NativeBackend final {
       native_backend_detail::populate_source_diagnostics(prepared.settings,
                                                          decoded.image,
                                                          requested_avif_encoder);
-      prepared.settings.avif_color_representation =
-          native_backend_detail::effective_avif_color_representation(
-              cfg_, decoded.image);
       native_backend_detail::populate_color_decision(prepared.settings, cfg_);
       if (decoded.image.width == 0 || decoded.image.height == 0 ||
           decoded.image.width > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
           decoded.image.height > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
-        return prepare_failed("AVIF encoder 输入尺寸超过 API 限制。", prepared.settings);
+        return prepare_failed(awj::message("AVIF encoder 输入尺寸超过 API 限制。", "AVIF dimensions exceed the encoder API limit."), prepared.settings);
       }
       if (decoded.image.width > std::numeric_limits<std::uint64_t>::max() / decoded.image.height) {
-        return prepare_failed("AVIF encoder 输入尺寸过大。", prepared.settings);
+        return prepare_failed(awj::message("AVIF encoder 输入尺寸过大。", "AVIF dimensions are too large."), prepared.settings);
       }
       const auto pixel_count = static_cast<std::uint64_t>(decoded.image.width) *
                                static_cast<std::uint64_t>(decoded.image.height);
+      if (prepared.settings.avif_grid_plan && manual_image_size_mode(cfg_.image_size_limit.mode)) {
+        // A manual limit can resize after preflight; use the actual samples.
+        if (decoded.image.width <= aom_large_image_limits.max_width &&
+            decoded.image.height <= aom_large_image_limits.max_height &&
+            pixel_count <= aom_large_image_limits.max_pixels) {
+          prepared.settings.avif_grid_plan.reset();
+        } else {
+          auto grid = plan_grid(GridPlanRequest{
+              .width = static_cast<std::uint32_t>(decoded.image.width),
+              .height = static_cast<std::uint32_t>(decoded.image.height),
+              .mode = GridMode::auto_grid,
+              .clamped_padding_enabled = cfg_.experimental_clamped_grid_padding});
+          if (!grid) return prepare_failed(grid.error(), prepared.settings);
+          prepared.settings.avif_grid_plan = *grid;
+        }
+      }
       const auto has_non_opaque_alpha = decoder_common::has_non_opaque_alpha(decoded.image,
                                                                              "AVIF encoder");
       if (!has_non_opaque_alpha) {
@@ -2260,7 +2486,6 @@ class NativeBackend final {
       }
       prepared.settings.has_non_opaque_alpha = *has_non_opaque_alpha;
 
-      const bool explicit_svt = requested_avif_encoder == AvifEncoderMode::svt;
       const bool must_preserve_alpha = native_backend_detail::alpha_must_be_preserved(
           cfg_.alpha_policy, prepared.settings.source_has_alpha_channel, *has_non_opaque_alpha);
       const bool requested_avif_lossless =
@@ -2268,51 +2493,32 @@ class NativeBackend final {
       const bool avif_lossless = requested_avif_lossless;
 
       const bool identity_representation =
-          prepared.settings.avif_color_representation ==
-          AvifColorRepresentation::rgb_identity;
+          prepared.settings.color_representation ==
+          ColorRepresentation::rgb_identity;
       if (identity_representation &&
           (cfg_.chroma_mode == ChromaMode::yuv420 ||
-           cfg_.chroma_mode == ChromaMode::yuv422)) {
+           cfg_.chroma_mode == ChromaMode::yuv422 ||
+           cfg_.chroma_mode == ChromaMode::yuv400)) {
         return prepare_failed(
-            "RGB(A)/GBR(A) Identity AVIF 必须使用 4:4:4；请使用 chroma=auto/444。",
+            awj::message("RGB(A)/GBR(A) Identity AVIF 必须使用 4:4:4；请使用 chroma=auto/444。", "RGB(A) AVIF requires 4:4:4. Use --chroma auto or 444."),
             prepared.settings);
       }
-      if (identity_representation &&
-          (requested_avif_encoder == AvifEncoderMode::svt ||
-           requested_avif_encoder == AvifEncoderMode::zenrav1e)) {
-        return prepare_failed(
-            "RGB(A)/GBR(A) Identity AVIF 仅支持 AOM；请使用 avif-encoder=auto/aom。",
-            prepared.settings);
-      }
+
       if (identity_representation && cfg_.matrix_coefficients &&
           *cfg_.matrix_coefficients != 0) {
         return prepare_failed(
-            "RGB(A)/GBR(A) Identity 与非 Identity matrix-coefficients 冲突。",
+            awj::message("RGB(A)/GBR(A) Identity 与非 Identity matrix-coefficients 冲突。", "RGB(A) requires the identity matrix."),
             prepared.settings);
       }
       if (!identity_representation && cfg_.matrix_coefficients &&
           *cfg_.matrix_coefficients == 0) {
         return prepare_failed(
-            "YUV 颜色表示不能使用 Identity matrix-coefficients；请选择 "
-            "RGB(A)/GBR(A) 或移除该参数。",
+            awj::message("YUV 颜色表示不能使用 Identity matrix-coefficients；请选择 "
+            "RGB(A)/GBR(A) 或移除该参数。", "YUV requires a non-identity matrix. Use RGB(A) or omit the matrix option."),
             prepared.settings);
       }
 
-      if (explicit_svt) {
-        if (must_preserve_alpha) {
-          prepared.settings.alpha_reason = cfg_.alpha_policy == AlphaModePolicy::force
-                                               ? "force 请求保留 alpha，但 SVT 不支持 alpha"
-                                               : "auto 需要保留非不透明 alpha，但 SVT 不支持 alpha";
-          return prepare_failed(
-              "svt-av1-hdr AVIF encoder 不支持保留 alpha；请使用 --alpha off 或改用 AOM。",
-              prepared.settings);
-        }
-        if (requested_avif_lossless) {
-          return prepare_failed(
-              "svt-av1-hdr 不支持 AVIF 无损/q100；请改用 --avif-encoder auto/aom。",
-              prepared.settings);
-        }
-      }
+
 
       const auto selection_requested_encoder =
           (identity_representation || avif_lossless) &&
@@ -2323,72 +2529,25 @@ class NativeBackend final {
       if (identity_representation) {
         selection_requested_chroma = ChromaMode::yuv444;
         prepared.settings.chroma_reason =
-            "RGB(A)/GBR(A) Identity 强制使用 4:4:4 chroma";
-      } else if (explicit_svt) {
-        if (cfg_.chroma_mode != ChromaMode::auto_keep &&
-            cfg_.chroma_mode != ChromaMode::yuv420) {
-          prepared.settings.requested_chroma_mode = cfg_.chroma_mode;
-          prepared.settings.chroma_mode = ChromaMode::yuv420;
-          prepared.settings.chroma_reason =
-              "显式选择 SVT 但请求了非 420 chroma，已拒绝而不是静默降采样";
-          return prepare_failed(
-              "svt-av1-hdr AVIF encoder only supports 420 chroma；请使用 chroma=420/auto，或改用 AOM。",
-              prepared.settings);
-        }
-        selection_requested_chroma = ChromaMode::yuv420;
-        prepared.settings.chroma_reason = cfg_.chroma_mode == ChromaMode::yuv420
-                                             ? "显式选择 SVT 使用 420 chroma"
-                                             : "显式选择 SVT 有损编码强制使用 420 chroma";
+            awj::message("RGB(A)/GBR(A) Identity 强制使用 4:4:4 chroma", "RGB(A) requires 4:4:4");
       } else if (cfg_.chroma_mode != ChromaMode::auto_keep) {
         selection_requested_chroma = cfg_.chroma_mode;
-        prepared.settings.chroma_reason = "用户请求 chroma";
+        prepared.settings.chroma_reason = awj::message("用户请求 chroma", "Explicit chroma setting");
       } else {
         selection_requested_chroma = native_backend_detail::lossless_source_chroma(decoded.image);
-        if (selection_requested_chroma == ChromaMode::auto_keep) {
-          selection_requested_chroma = ChromaMode::yuv420;
-        }
-        prepared.settings.chroma_reason = std::format(
-            "chroma auto 根据源图选择 {} chroma",
+        prepared.settings.chroma_reason = awj::message_format("chroma auto 参考 avifenc 根据源图选择 {} chroma",
+        "AVIF automatically selected {} from the source",
             chroma_mode_name(selection_requested_chroma));
       }
 
-      std::optional<int> selection_requested_bit_depth{};
-      if (explicit_svt) {
-        if (cfg_.bit_depth) {
-          selection_requested_bit_depth = cfg_.bit_depth;
-          prepared.settings.bit_depth_reason = "用户明确请求 bit-depth";
-        } else if (prepared.settings.source_bit_depth && *prepared.settings.source_bit_depth >= 10) {
-          selection_requested_bit_depth = prepared.settings.source_bit_depth;
-          prepared.settings.bit_depth_reason = std::format(
-              "显式选择 SVT 继承源图 {}-bit 输出", *prepared.settings.source_bit_depth);
-        }
-      } else if (cfg_.bit_depth) {
-        selection_requested_bit_depth = cfg_.bit_depth;
-        prepared.settings.bit_depth_reason = "用户明确请求 bit-depth";
-      } else if (avif_lossless) {
-        selection_requested_bit_depth =
-            native_backend_detail::lossless_source_bit_depth(decoded.image);
-        if (selection_requested_bit_depth &&
-            *selection_requested_bit_depth < 10) {
-          selection_requested_bit_depth = 10;
-          prepared.settings.bit_depth_reason =
-              "无损 auto 将低于 10-bit 的源图提升为 10-bit 输出";
-        } else {
-          prepared.settings.bit_depth_reason =
-              native_backend_detail::lossless_uses_decoded_bit_depth(
-                  decoded.image)
-                  ? "无损模式继承解码后的 bit-depth"
-                  : "无损模式继承源图 bit-depth";
-        }
-      } else if (prepared.settings.source_bit_depth && *prepared.settings.source_bit_depth >= 10) {
-        selection_requested_bit_depth = prepared.settings.source_bit_depth;
-        prepared.settings.bit_depth_reason = std::format(
-            "lossy preserved source {}-bit depth", *prepared.settings.source_bit_depth);
-      }
-      if (!avif_lossless && !selection_requested_bit_depth &&
-          prepared.settings.source_bit_depth && *prepared.settings.source_bit_depth == 8) {
-        prepared.settings.bit_depth_reason = "有损 auto 可能将 8-bit 源图升至编码器首选 bit-depth";
-      }
+      const std::optional<int> selection_requested_bit_depth = prepared.settings.bit_depth;
+      prepared.settings.bit_depth_reason = cfg_.bit_depth ? awj::message("用户明确请求 bit-depth", "Explicit bit depth")
+          : awj::message("按所选呈现有效精度自动选择 AVIF 10/12-bit，不按容器原底图降精度", "Automatic AVIF depth follows the selected rendition");
+      // The codec's single-image bounds apply to a Grid cell, not the canvas.
+      const auto encode_width = prepared.settings.avif_grid_plan
+          ? prepared.settings.avif_grid_plan->tile_width : static_cast<std::uint32_t>(decoded.image.width);
+      const auto encode_height = prepared.settings.avif_grid_plan
+          ? prepared.settings.avif_grid_plan->tile_height : static_cast<std::uint32_t>(decoded.image.height);
       const auto selection = select_avif_encoder_for_current_build(AvifEncoderSelectionRequest{
           .requested_encoder = selection_requested_encoder,
           .requested_chroma = selection_requested_chroma,
@@ -2399,12 +2558,10 @@ class NativeBackend final {
           .must_preserve_alpha = must_preserve_alpha,
           .visual_quality_search = cfg_.visual_quality.has_value(),
           .speed_explicit = cfg_.speed.has_value(),
-          .allow_zenrav1e_alpha = false,
-          .pixel_count = pixel_count,
-          .width = static_cast<std::uint32_t>(decoded.image.width),
-          .height = static_cast<std::uint32_t>(decoded.image.height),
-          .speed = prepared.settings.speed},
-          cfg_.enable_experimental_encoders);
+          .pixel_count = static_cast<std::uint64_t>(encode_width) * encode_height,
+          .width = encode_width,
+          .height = encode_height,
+          .speed = prepared.settings.speed});
       if (!selection) {
         prepared.settings.requested_avif_encoder = selection_requested_encoder;
         prepared.settings.requested_chroma_mode = selection_requested_chroma;
@@ -2415,7 +2572,7 @@ class NativeBackend final {
             prepared.settings.source_has_alpha_channel, false, prepared.settings.encoder_supports_alpha);
         if (cfg_.alpha_policy == AlphaModePolicy::force &&
             prepared.settings.source_has_alpha_channel && !prepared.settings.encoder_supports_alpha) {
-          prepared.settings.alpha_reason = "force 请求保留 alpha，但当前编码器不支持 alpha";
+          prepared.settings.alpha_reason = awj::message("force 请求保留 alpha，但当前编码器不支持 alpha", "Cannot keep alpha with this encoder");
         }
         return prepare_failed(selection.error(), prepared.settings);
       }
@@ -2446,47 +2603,46 @@ class NativeBackend final {
           prepared.settings.source_has_alpha_channel, preserve_alpha,
           prepared.settings.encoder_supports_alpha);
       if (!prepared.settings.source_has_alpha_channel) {
-        prepared.settings.alpha_reason = "源图没有 alpha 通道";
+        prepared.settings.alpha_reason = awj::message("源图没有 alpha 通道", "Input has no alpha channel");
       } else if (cfg_.alpha_policy == AlphaModePolicy::off) {
-        prepared.settings.alpha_reason = "用户请求移除 alpha";
+        prepared.settings.alpha_reason = awj::message("用户请求移除 alpha", "Alpha removed by request");
       } else if (cfg_.alpha_policy == AlphaModePolicy::automatic && !*has_non_opaque_alpha) {
-        prepared.settings.alpha_reason = "auto 移除全不透明 alpha";
+        prepared.settings.alpha_reason = awj::message("auto 移除全不透明 alpha", "Removed fully opaque alpha");
       } else if (cfg_.alpha_policy == AlphaModePolicy::automatic &&
                  prepared.settings.encoder_supports_alpha) {
-        prepared.settings.alpha_reason = "auto 保留非不透明 alpha，因为当前编码器支持 alpha";
+        prepared.settings.alpha_reason = awj::message("auto 保留非不透明 alpha，因为当前编码器支持 alpha", "Kept non-opaque alpha");
       } else if (cfg_.alpha_policy == AlphaModePolicy::automatic) {
-        prepared.settings.alpha_reason = "auto 移除 alpha，因为当前编码器不支持 alpha";
+        prepared.settings.alpha_reason = awj::message("auto 移除 alpha，因为当前编码器不支持 alpha", "Encoder does not support alpha");
       } else if (prepared.settings.encoder_supports_alpha) {
-        prepared.settings.alpha_reason = "force 保留源图 alpha 通道";
+        prepared.settings.alpha_reason = awj::message("force 保留源图 alpha 通道", "Preserved alpha by request");
       } else {
-        prepared.settings.alpha_reason = "force 请求保留 alpha，但当前编码器不支持 alpha";
+        prepared.settings.alpha_reason = awj::message("force 请求保留 alpha，但当前编码器不支持 alpha", "Cannot keep alpha with this encoder");
       }
       native_backend_detail::populate_applied_avif_color_diagnostics(prepared.settings,
                                                                      cfg_,
-                                                                     selection->applied_encoder,
                                                                      selection->applied_chroma,
                                                                      avif_lossless);
       prepared.avif_bit_depth_reason = prepared.settings.bit_depth_reason;
       native_backend_detail::log_info_noexcept(logger_, [&] {
-        return std::format(
+        return awj::compat::format(
             "AVIF decision: item={:04} user_encoder={} user_chroma={} source_chroma={} color_representation_requested={} color_representation_applied={} source_bit_depth={} alpha_policy={} source_alpha={} non_opaque_alpha={} selected_encoder={} requested_chroma={} applied_chroma={} requested_bit_depth={} applied_bit_depth={} applied_alpha={} fallback={} chroma_reason={} alpha_reason={} bit_depth_reason={} color_source={}",
             image.index + 1,
             prepared.settings.user_encoder_id,
             prepared.settings.user_chroma,
             prepared.settings.source_chroma,
-            avif_color_representation_name(
-                prepared.settings.requested_avif_color_representation),
-            avif_color_representation_name(
-                prepared.settings.avif_color_representation),
-            prepared.settings.source_bit_depth ? std::format("{}", *prepared.settings.source_bit_depth) : std::string{""},
+            color_representation_name(
+                prepared.settings.requested_color_representation),
+            color_representation_name(
+                prepared.settings.color_representation),
+            prepared.settings.source_bit_depth ? awj::compat::format("{}", *prepared.settings.source_bit_depth) : std::string{""},
             prepared.settings.alpha_policy_name,
             prepared.settings.source_alpha_mode,
             *has_non_opaque_alpha ? "true" : "false",
             avif_encoder_mode_name(selection->applied_encoder),
             chroma_mode_name(selection->requested_chroma),
             chroma_mode_name(selection->applied_chroma),
-            selection->requested_bit_depth ? std::format("{}", *selection->requested_bit_depth) : std::string{""},
-            selection->applied_bit_depth ? std::format("{}", *selection->applied_bit_depth) : std::string{""},
+            selection->requested_bit_depth ? awj::compat::format("{}", *selection->requested_bit_depth) : std::string{""},
+            selection->applied_bit_depth ? awj::compat::format("{}", *selection->applied_bit_depth) : std::string{""},
             prepared.settings.applied_alpha,
             selection->fallback_reason,
             prepared.settings.chroma_reason,
@@ -2494,15 +2650,13 @@ class NativeBackend final {
             prepared.settings.bit_depth_reason,
             prepared.settings.color_metadata_source);
       });
-      if (selection->applied_encoder != AvifEncoderMode::svt) {
-        prepared.encoder = native_backend_detail::encoder_for_output_format(
-            cfg_.output_format, selection->applied_encoder);
-      }
+      prepared.encoder = native_backend_detail::encoder_for_output_format(
+          cfg_.output_format, selection->applied_encoder);
     } else {
       if (cfg_.output_format == OutputFormat::png ||
           cfg_.output_format == OutputFormat::jxl ||
           cfg_.output_format == OutputFormat::webp ||
-          cfg_.output_format == OutputFormat::jpgli) {
+          cfg_.output_format == OutputFormat::jpg) {
         native_backend_detail::populate_source_image_diagnostics(prepared.settings,
                                                                  decoded.image);
         const auto alpha_decision = native_backend_detail::populate_regular_alpha_decision(
@@ -2511,95 +2665,135 @@ class NativeBackend final {
           return prepare_failed(alpha_decision.error(), prepared.settings);
         }
         native_backend_detail::populate_regular_color_decision(prepared.settings, cfg_);
-        if (cfg_.output_format == OutputFormat::png && !cfg_.strip_metadata &&
-            prepared.settings.applied_icc != "kept" && decoded.image.source_info &&
-            (decoded.image.source_info->color_primaries ||
-             decoded.image.source_info->transfer_characteristics)) {
-          prepared.settings.applied_color_primaries = decoded.image.source_info->color_primaries;
-          prepared.settings.applied_transfer_characteristics = decoded.image.source_info->transfer_characteristics;
-          prepared.settings.applied_matrix_coefficients = 0;
-          prepared.settings.applied_color_range = decoded.image.source_info->color_range.value_or(1);
-          prepared.settings.applied_hdr_metadata = decoded.image.source_info->has_hdr_metadata ? "kept" : "none";
-          prepared.settings.color_metadata_source = "png-cicp";
-          prepared.settings.color_reason = "使用 PNG cICP 写入源图色彩/HDR 元数据";
-        }
         if (cfg_.output_format == OutputFormat::png) {
-          if (cfg_.bit_depth && *cfg_.bit_depth != decoded.image.bit_depth) {
-            return prepare_failed(
-                std::format("PNG 当前按解码 RGBA buffer 写入 {}-bit；请留空 bit-depth，或使用匹配的 {}。",
-                            decoded.image.bit_depth, decoded.image.bit_depth),
-                prepared.settings);
-          }
-          prepared.settings.bit_depth = decoded.image.bit_depth;
-          prepared.settings.bit_depth_reason = cfg_.bit_depth
-                                                   ? "用户明确请求 PNG 源图匹配 bit-depth"
-                                                   : "PNG 继承解码 RGBA buffer bit-depth";
+          prepared.settings.applied_matrix_coefficients = 0;
+          prepared.settings.applied_color_range = 1;
+          prepared.settings.bit_depth_reason = cfg_.bit_depth ? awj::message("用户明确请求 PNG 8/16-bit", "Explicit PNG depth")
+              : *hdr_signal ? awj::message("所选 HDR 呈现默认 PNG 16-bit", "HDR rendition defaults to 16-bit PNG") : awj::message("PNG 兼容性优先：SDR 默认 8-bit", "SDR defaults to 8-bit PNG");
         }
-        if (cfg_.output_format == OutputFormat::jpgli) {
+        if (cfg_.output_format == OutputFormat::jxl)
+          prepared.settings.bit_depth_reason = cfg_.bit_depth ? awj::message("用户明确请求 JXL 码流位深", "Explicit JXL depth")
+              : awj::message("所选呈现默认 JXL 16-bit，与 SDR/HDR 判断独立", "Automatic JXL depth follows the selected rendition");
+        if (cfg_.output_format == OutputFormat::jpg) {
           prepared.settings.user_chroma =
               chroma_mode_name(prepared.settings.requested_chroma_mode);
           prepared.settings.bit_depth = 8;
           prepared.settings.bit_depth_reason =
-              cfg_.bit_depth ? "用户明确请求 JPGLI 8-bit 输出"
-                             : "JPGLI 输出 JPEG 兼容 8-bit precision";
+              cfg_.bit_depth ? awj::message("用户明确请求 JPG 8-bit 输出", "Explicit 8-bit JPG")
+                             : awj::message("JPG 输出 JPEG 兼容 8-bit precision", "JPG uses 8-bit precision");
+          // Fix the sampling before any RGB/tone-map conversion loses the source layout.
+          const bool hdr_jpeg = *hdr_signal && cfg_.gain_map != GainMapMode::off;
           prepared.settings.chroma_mode =
-              cfg_.chroma_mode == ChromaMode::auto_keep && !cfg_.jpegli_xyb
-                  ? ChromaMode::yuv444
+              cfg_.chroma_mode == ChromaMode::auto_keep && !prepared.settings.jpegli_xyb && !hdr_jpeg
+                  ? jpeg_auto_chroma(decoded.image)
                   : cfg_.chroma_mode;
+          if (!prepared.settings.jpegli_xyb) {
+            prepared.settings.applied_matrix_coefficients = 6;
+            prepared.settings.applied_color_range = 1;
+          }
           prepared.settings.chroma_reason =
               cfg_.chroma_mode == ChromaMode::auto_keep
-                  ? (cfg_.jpegli_xyb ? "XYB 模式使用 Jpegli 默认 RGB/XYB 采样"
-                                     : "JPGLI auto 使用 Jpegli 默认无色度降采样")
-                  : "用户请求 JPGLI chroma";
-          if (cfg_.jpegli_xyb && !cfg_.strip_metadata) {
-            prepared.settings.applied_icc =
-                prepared.settings.source_has_icc ? "stripped-xyb" : "none";
-            prepared.settings.color_metadata_source =
-                prepared.settings.source_has_icc ? "xyb-no-source-icc" : "encoder-default";
-            prepared.settings.color_reason =
-                prepared.settings.source_has_icc
-                    ? "XYB 模式不写入源 ICC，避免源色彩配置与 XYB/RGB 量化模式冲突"
-                    : prepared.settings.color_reason;
-          }
+                  ? (prepared.settings.jpegli_xyb ? awj::message("XYB 使用 JPEGli 默认采样，仅对 B 分量降采样", "Default XYB sampling reduces only the B channel")
+                                     : awj::message_format("JPG chroma auto 根据源图选择 {} chroma",
+        "JPG automatically selected {} from the source",
+                                                   chroma_mode_name(prepared.settings.chroma_mode)))
+                  : awj::message("用户请求 JPG 色度采样", "Explicit JPG chroma setting");
         }
       }
       prepared.encoder = native_backend_detail::encoder_for_output_format(
           cfg_.output_format, requested_avif_encoder);
     }
 
-    if (!prepared.encoder && !(cfg_.output_format == OutputFormat::avif &&
-                               prepared.settings.avif_encoder == AvifEncoderMode::svt)) {
-      return prepare_failed(std::format("native backend 暂不支持输出格式: {}",
+    if (!prepared.encoder) {
+      return prepare_failed(awj::message_format("native backend 暂不支持输出格式: {}",
+        "Unsupported output format {}",
                                         output_format_name(cfg_.output_format)),
                             prepared.settings);
     }
     return std::move(prepared);
   }
 
-  [[nodiscard]] std::expected<NativeEncodeResult, std::string> execute_encode(
-      const ImageDecodeResult& decoded,
+  [[nodiscard]] awj::compat::expected<NativeEncodeResult, std::string> execute_encode(
+      ImageDecodeResult& decoded,
       ImageEncoder* encoder,
       const NativeEncodeSettings& settings,
       const fs::path& output_path,
-      std::stop_token stop_token) const {
+      awj::compat::stop_token stop_token,
+      EncodeResult& memory_result,
+      std::uint64_t compressed_bytes,
+      std::uint64_t additional_resident_bytes = 0) const {
+    const bool source_has_gain_map = decoded.image.source_info && decoded.image.source_info->source_has_gain_map;
     const auto encode_started = native_backend_detail::Clock::now();
     if (stop_token.stop_requested()) {
-      return std::unexpected{"任务已取消。"};
+      return awj::compat::unexpected{awj::message("任务已取消。", "Canceled.")};
     }
     auto effective_settings = settings;
-    const ImageBuffer* effective_image = &decoded.image;
-    std::optional<native_backend_detail::SdrImageConversion> sdr_fallback;
-    std::optional<ImageBuffer> materialized_scrgb_hdr;
-    if (native_backend_detail::sdr_only_format_conversion_needed(cfg_.output_format,
-                                                                 decoded.image)) {
-      auto converted = native_backend_detail::rgba_to_rgba8_for_sdr_only_format(decoded.image);
-      if (!converted) {
-        return std::unexpected{converted.error()};
+    double color_convert_seconds = -1.0;
+    if (cfg_.color_primaries || cfg_.transfer_characteristics) {
+      const auto conversion_started = native_backend_detail::Clock::now();
+      if (native_backend_detail::image_has_metadata(decoded.image, MetadataKind::icc)) {
+        auto verified = gain_map_detail::resolve_iso_color(decoded.image, stop_token);
+        if (!verified) return awj::compat::unexpected{verified.error()};
+        gain_map_detail::normalize_iso_base(decoded.image, *verified);
       }
-      sdr_fallback = std::move(*converted);
-      effective_image = &sdr_fallback->image;
-      effective_settings.bit_depth = 8;
-      if (sdr_fallback->hdr_tone_mapped) {
+      if (native_backend_detail::requested_color_conversion_needed(decoded.image, cfg_)) {
+        auto converted = convert_image_pixels(decoded.image, PixelConversionRequest{
+            .format = PixelFormat::rgba, .bit_depth = 16,
+            .preserve_alpha = effective_settings.applied_alpha == "kept",
+            .color_primaries = cfg_.color_primaries,
+            .transfer_characteristics = cfg_.transfer_characteristics}, stop_token, effective_settings.resources);
+        if (!converted) return awj::compat::unexpected{converted.error()};
+        decoded.image = std::move(*converted);
+      }
+      if (decoded.image.source_info) {
+        effective_settings.applied_color_primaries = decoded.image.source_info->color_primaries;
+        effective_settings.applied_transfer_characteristics = decoded.image.source_info->transfer_characteristics;
+        effective_settings.applied_icc = "none";
+        effective_settings.source_content_light = decoded.image.source_info->content_light;
+        effective_settings.color_reason = awj::message("按明确源色彩实际转换像素，必要颜色信令不随 strip 删除", "Converted source colors and retained required color information");
+      }
+      color_convert_seconds = native_backend_detail::elapsed_seconds(conversion_started);
+    }
+    if (cfg_.output_format == OutputFormat::jpg) {
+      auto signal = hdr::has_explicit_hdr_signal(decoded.image);
+      if (!signal) return awj::compat::unexpected{signal.error()};
+      if (gain_map_forced(cfg_.gain_map) && !*signal) {
+        effective_settings.encoder_fallback_reason = "SDR input -> SDR JPEG";
+        effective_settings.color_reason += awj::message("；原输入仅有 SDR，保留单层且不伪造 HDR/Gain Map", ". Single SDR input kept as SDR");
+      }
+#if AWJ_HAS_JPEGLI
+      if (*signal && cfg_.gain_map != GainMapMode::off) {
+        std::optional<ImageBuffer> rgb;
+        if (is_yuv_format(decoded.image.pixel_format)) {
+          auto converted = convert_image_pixels(decoded.image, PixelConversionRequest{.format = PixelFormat::rgba,
+              .bit_depth = decoded.image.bit_depth > 8 ? 16 : 8, .preserve_alpha = false},
+              stop_token, effective_settings.resources);
+          if (!converted) return awj::compat::unexpected{converted.error()};
+          rgb = std::move(*converted);
+        } else if (decoded.image.geometry) {
+          auto transformed = resize_native_pixels(decoded.image, decoded.image.width, decoded.image.height,
+                                                   stop_token, effective_settings.resources);
+          if (!transformed) return awj::compat::unexpected{transformed.error()};
+          rgb = std::move(*transformed);
+        }
+        auto result = encode_hdr_jpeg(rgb ? *rgb : decoded.image, effective_settings, stop_token);
+        if (result) {
+          result->diagnostics.timing.encode_seconds = native_backend_detail::elapsed_seconds(encode_started);
+          result->diagnostics.timing.color_convert_seconds = color_convert_seconds;
+        }
+        return result;
+      }
+#endif
+    }
+    const ImageBuffer* effective_image = &decoded.image;
+    std::optional<ImageBuffer> search_reference;
+    if (native_backend_detail::sdr_only_format_conversion_needed(cfg_.output_format, decoded.image)) {
+      auto signal = hdr::has_explicit_hdr_signal(decoded.image);
+      if (!signal) return awj::compat::unexpected{signal.error()};
+      effective_settings.tone_map_to_sdr_pixels = *signal;
+      if (cfg_.output_format != OutputFormat::png) effective_settings.bit_depth = 8;
+      else effective_settings.bit_depth = settings.bit_depth.value_or(8);
+      if (*signal) {
         effective_settings.applied_color_primaries = 1;
         effective_settings.applied_transfer_characteristics = 13;
         effective_settings.applied_matrix_coefficients = 0;
@@ -2608,32 +2802,13 @@ class NativeBackend final {
         effective_settings.applied_hdr_metadata = "sdr-tone-map";
         effective_settings.color_metadata_source = "hdr-sdr-srgb";
         effective_settings.encoder_fallback_reason = "HDR -> SDR tone-map";
-        effective_settings.color_reason = "目标格式不支持 HDR，已转换为 SDR sRGB";
-      } else {
-        effective_settings.bit_depth_reason = "目标格式只支持 8-bit，已按 SDR 缩减位深";
-        if (effective_settings.source_has_hdr_metadata) {
-          effective_settings.applied_hdr_metadata = "sdr-fallback";
-          effective_settings.encoder_fallback_reason = "HDR -> SDR fallback";
-          effective_settings.color_reason =
-              "目标格式不支持源 HDR 元数据，已按 SDR 缩减位深";
-        }
-      }
+        effective_settings.color_reason = awj::message("目标格式不支持 HDR，且没有可复用的 SDR 端点，已转换为 SDR sRGB", "No SDR rendition available, converted to SDR sRGB");
+        effective_settings.rendition.selected = "sdr";
+        effective_settings.rendition.origin = "tone-mapped";
+        effective_settings.rendition.tone_mapped = true;
+        effective_settings.rendition.reused_sdr = false;
+      } else effective_settings.bit_depth_reason = awj::message("目标格式只支持 8-bit，已按 SDR 缩减位深", "Reduced to 8-bit for an SDR output format");
     } else if (decoded.image.sample_representation == SampleRepresentation::ieee_half_float) {
-      auto materialized = hdr::materialize_scrgb_as_hdr10(decoded.image);
-      if (!materialized) {
-        return std::unexpected{materialized.error()};
-      }
-      materialized_scrgb_hdr = std::move(*materialized);
-      effective_image = &*materialized_scrgb_hdr;
-      // materialize_scrgb_as_hdr10() produces a 16-bit UNORM RGB container for
-      // libavif/JXL input conversion. For AVIF, the target bitstream depth was
-      // already selected during prepare_encode() (for example 16-bit source ->
-      // AOM 12-bit). Do not overwrite that encoder decision with the container
-      // storage depth. Other HDR-capable formats still inherit the materialized
-      // buffer depth as before.
-      if (cfg_.output_format != OutputFormat::avif) {
-        effective_settings.bit_depth = materialized_scrgb_hdr->bit_depth;
-      }
       effective_settings.applied_color_primaries = 9;
       effective_settings.applied_transfer_characteristics = 16;
       effective_settings.applied_matrix_coefficients = 9;
@@ -2641,102 +2816,91 @@ class NativeBackend final {
       effective_settings.applied_icc = "stripped-scrgb-hdr";
       effective_settings.applied_hdr_metadata = "scrgb-to-hdr";
       effective_settings.color_metadata_source = "scrgb-linear-to-bt2020-pq";
-      effective_settings.encoder_fallback_reason = "scRGB -> BT.2020/PQ";
-      effective_settings.color_reason = "scRGB FP16 仅在 HDR 输出阶段转换为 BT.2020/PQ";
+      effective_settings.encoder_fallback_reason = source_has_gain_map ? "Gain Map linear HDR -> BT.2020/PQ" : "scRGB -> BT.2020/PQ";
+      effective_settings.color_reason = awj::message("线性 FP16 直接转换为目标 BT.2020/PQ 像素", "Linear FP16 converted to BT.2020/PQ");
     }
-    const bool use_svtav1hdr = cfg_.output_format == OutputFormat::avif &&
-                               effective_settings.avif_encoder == AvifEncoderMode::svt;
+    // 视觉搜索共享稳定 RGB 参考；独立物化时外层原图仍存活到所有候选结束。
+    if (cfg_.visual_quality && (effective_settings.tone_map_to_sdr_pixels ||
+        decoded.image.sample_representation == SampleRepresentation::ieee_half_float)) {
+      auto converted = convert_image_pixels(decoded.image, PixelConversionRequest{.format = PixelFormat::rgba,
+          .bit_depth = effective_settings.tone_map_to_sdr_pixels ? 8 : 16,
+          .preserve_alpha = effective_settings.applied_alpha == "kept",
+          .tone_map_to_sdr = effective_settings.tone_map_to_sdr_pixels},
+          stop_token, effective_settings.resources);
+      if (!converted) return awj::compat::unexpected{converted.error()};
+      search_reference = std::move(*converted); effective_image = &*search_reference;
+      // 初次准入已预留参考；现在用真实 capacity 精化，仍只在持有 ticket 内选缓存。
+      if (!admit_encoding_memory(memory_result, decoded, effective_settings, compressed_bytes,
+              additional_resident_bytes, &*search_reference))
+        return awj::compat::unexpected{memory_result.message};
+      // codec 几何已把稳定参考作为 source 计费；这里只补它看不到的原图，不能再加参考。
+      effective_settings.resources.geometry_retained_bytes = hdr_cost::add(
+          effective_settings.resources.geometry_retained_bytes, resident_image_bytes(decoded.image));
+      effective_settings.tone_map_to_sdr_pixels = false;
+    }
     if (cfg_.visual_quality) {
       auto output_decoder = native_backend_detail::decoder_for_output_format(
-          cfg_.output_format, effective_settings.resources.encoder_threads_per_file);
+          cfg_.output_format, per_file_thread_budget(effective_settings.resources));
       const auto candidate_path = output_path.parent_path() /
                                   (output_path.filename().wstring() + L".candidate");
-      if (use_svtav1hdr) {
-        class SvtAv1HdrImageEncoder final : public ImageEncoder {
-         public:
-          [[nodiscard]] std::string_view id() const noexcept override { return "svt-av1-hdr"; }
-          [[nodiscard]] CodecCapabilities capabilities() const override {
-            return CodecCapabilities{.output_format = OutputFormat::avif,
-                                     .features = CodecFeature::thread_control |
-                                                 CodecFeature::visual_quality_search,
-                                     .bit_depths = {8, 10}};
-          }
-          std::expected<NativeEncodeResult, std::string> encode(
-              const ImageBuffer& image,
-              const NativeEncodeSettings& settings,
-              std::stop_token stop_token = {}) const override {
-            return encode_svtav1hdr_in_process(image, settings, stop_token);
-          }
-        } svt_encoder;
-        auto search = encode_with_native_visual_quality_search(*effective_image, svt_encoder,
-                                                               *output_decoder, effective_settings,
-                                                               candidate_path, stop_token);
-        if (!search) {
-          return std::unexpected{search.error()};
-        }
-        search->encode_result.diagnostics.timing.encode_seconds =
-            search->encode_result.diagnostics.timing.visual_quality_candidate_encode_seconds;
-        search->encode_result.visual_quality_target_met = search->target_met;
-        return std::move(search->encode_result);
-      }
+
 
       auto search = encode_with_native_visual_quality_search(*effective_image, *encoder,
                                                              *output_decoder, effective_settings,
                                                              candidate_path, stop_token);
       if (!search) {
-        return std::unexpected{search.error()};
+        return awj::compat::unexpected{search.error()};
       }
       search->encode_result.diagnostics.timing.encode_seconds =
           search->encode_result.diagnostics.timing.visual_quality_candidate_encode_seconds;
       search->encode_result.visual_quality_target_met = search->target_met;
+      search->encode_result.diagnostics.timing.color_convert_seconds = color_convert_seconds;
       return std::move(search->encode_result);
     }
 
-    if (use_svtav1hdr) {
-      auto encoded = encode_svtav1hdr_in_process(*effective_image, effective_settings, stop_token);
-      if (encoded) {
-        encoded->diagnostics.timing.encode_seconds =
-            native_backend_detail::elapsed_seconds(encode_started);
-      }
-      return encoded;
-    }
+
     auto encoded = encoder->encode(*effective_image, effective_settings, stop_token);
     if (encoded) {
       encoded->diagnostics.timing.encode_seconds =
           native_backend_detail::elapsed_seconds(encode_started);
+      encoded->diagnostics.timing.color_convert_seconds = color_convert_seconds;
     }
     return encoded;
   }
 
-  [[nodiscard]] EncodeResult finalize_result(EncodeResult result,
+  [[nodiscard]] EncodeResult finalize_result(EncodeResult& result,
                                              NativeEncodeResult encoded,
                                              const ImageDecodeResult& decoded,
                                              bool decoder_used_fallback,
                                              std::string avif_bit_depth_reason,
                                              EncodeStartedAt started,
-                                             std::stop_token stop_token) const {
-    const auto write_started = native_backend_detail::Clock::now();
-    if (auto written = native_backend_detail::write_output_bytes(
-            result.output_path, std::span<const std::byte>{encoded.encoded.bytes},
-            cfg_.collision_mode == CollisionMode::overwrite, stop_token);
-        !written) {
-      result.write_seconds = native_backend_detail::elapsed_seconds(write_started);
+                                             awj::compat::stop_token stop_token) const {
+    if (cpu_budget_) cpu_pinned_ = false;
+    if (!admit_output_cpu(result)) return result;
+    auto written = [&] {
+      native_backend_detail::ScopedStageTimer timer{result.write_seconds};
+      return native_backend_detail::write_output_bytes(
+          result.output_path, std::span<const std::byte>{encoded.encoded.bytes},
+          cfg_.collision_mode == CollisionMode::overwrite, stop_token);
+    }();
+    if (!written) {
       if (stop_token.stop_requested()) {
         cancel_if_requested(result, stop_token);
       } else {
         mark_failed(result, written.error());
       }
-      return result;
+      return std::move(result);
     }
-    result.write_seconds = native_backend_detail::elapsed_seconds(write_started);
 
     encoded.diagnostics.decoder_id = decoded.decoder_id;
     encoded.diagnostics.used_decoder_fallback = decoder_used_fallback;
     native_backend_detail::merge_stage_timing(encoded, result);
     native_backend_detail::copy_native_result(encoded, result);
-    if (!decoded.decoder_id.empty()) {
+    // copy_native_result already includes the actual JPEG sampling and XYB
+    // mode. The generic command below would erase both from the CSV.
+    if (!decoded.decoder_id.empty() && result.encoder_id != "jpegli") {
       result.decoder_id = decoded.decoder_id;
-      result.command = std::format("native:{}:{}:{} q{} speed={}",
+      result.command = awj::compat::format("native:{}:{}:{} q{} speed={}",
                                    result.output_format,
                                    result.decoder_id,
                                    result.encoder_id,
@@ -2752,34 +2916,54 @@ class NativeBackend final {
     result.ok = true;
     result.message = "OK";
     native_backend_detail::log_info_noexcept(logger_, [&] {
-      return std::format("native encode ok: item={:04}", result.index + 1);
+      return awj::compat::format("native encode ok: item={:04}", result.index + 1);
     });
+    if (result.encoder_id == "jpegli" && result.applied_color_representation == "xyb") {
+      native_backend_detail::log_info_noexcept(logger_, [&] {
+        return awj::compat::format("native JPEG: item={:04} {} icc={} {}", result.index + 1,
+                                   result.command, result.applied_icc, result.fallback_reason);
+      });
+    }
     native_backend_detail::log_info_noexcept(logger_, [&] {
-      return std::format(
-          "native timing: item={:04} total={}s decode={}s prepare={}s encode={}s vq={}s metrics={}s write={}s",
+      return awj::compat::format(
+          "native timing: item={:04} total={}s decode={}s resize={}s resize_workers={} prepare={}s encode={}s vq={}s metrics={}s write={}s",
           result.index + 1,
           native_backend_detail::format_timing_seconds(result.seconds),
           native_backend_detail::format_timing_seconds(result.decode_seconds),
+          native_backend_detail::format_timing_seconds(result.resize_seconds),
+          result.resize_workers,
           native_backend_detail::format_timing_seconds(result.prepare_seconds),
           native_backend_detail::format_timing_seconds(result.encode_seconds),
           native_backend_detail::format_timing_seconds(result.visual_quality_search_seconds),
           native_backend_detail::format_timing_seconds(result.visual_quality_metric_seconds),
           native_backend_detail::format_timing_seconds(result.write_seconds));
     });
+    native_backend_detail::log_info_noexcept(logger_, [&] {
+      return awj::compat::format(
+          "native rendition: item={:04} selected={} origin={} reference_depth={} reference_chroma={} reused_sdr={} tone_mapped={} gain_map={} map={}x{} map_depth={}",
+          result.index + 1, result.rendition.selected, result.rendition.origin,
+          result.rendition.reference_bit_depth.value_or(0), result.rendition.reference_chroma,
+          result.rendition.reused_sdr, result.rendition.tone_mapped, result.rendition.gain_map_generated,
+          result.rendition.gain_map_width, result.rendition.gain_map_height, result.rendition.gain_map_bit_depth);
+    });
+    native_backend_detail::log_info_noexcept(logger_, [&] {
+      return awj::compat::format(
+          "native HDR breakdown: item={:04} base_decode={}s aux_decode={}s map_render={}s map_compute={}s color_convert={}s render_workers={} compute_workers={} heif_tile_budget={} heif_codec_budget={}",
+          result.index + 1, native_backend_detail::format_timing_seconds(result.base_decode_seconds),
+          native_backend_detail::format_timing_seconds(result.auxiliary_decode_seconds),
+          native_backend_detail::format_timing_seconds(result.gain_map_render_seconds),
+          native_backend_detail::format_timing_seconds(result.gain_map_compute_seconds),
+          native_backend_detail::format_timing_seconds(result.color_convert_seconds),
+          result.gain_map_render_workers, result.gain_map_compute_workers,
+          result.heif_tile_parallelism, result.heif_codec_thread_budget);
+    });
     if (result.visual_quality_search_seconds >= 0.0) {
       native_backend_detail::log_info_noexcept(logger_, [&] {
-        return std::format(
-            "native vq breakdown: item={:04} candidates={} memory_fallback_decodes={} gpu_requested={} gpu_used={} gpu_path={} gpu_fallbacks={} gpu_fallback_reason={} candidate_encode={}s candidate_decode={}s candidate_io={}s luma={}s gmsd={}s ms_ssim={}s metrics={}s metric_share={}%",
+        return awj::compat::format(
+            "native vq breakdown: item={:04} candidates={} memory_fallback_decodes={} candidate_encode={}s candidate_decode={}s candidate_io={}s luma={}s gmsd={}s ms_ssim={}s metrics={}s metric_share={}%",
             result.index + 1,
             result.visual_quality_candidate_count,
             result.visual_quality_decode_memory_fallback_count,
-            result.visual_quality_gpu_requested ? "true" : "false",
-            result.visual_quality_gpu_used ? "true" : "false",
-            result.visual_quality_gpu_path.empty() ? "-" : result.visual_quality_gpu_path,
-            result.visual_quality_gpu_fallback_count,
-            result.visual_quality_gpu_fallback_reason.empty()
-                ? "-"
-                : result.visual_quality_gpu_fallback_reason,
             native_backend_detail::format_timing_seconds(result.visual_quality_candidate_encode_seconds),
             native_backend_detail::format_timing_seconds(result.visual_quality_candidate_decode_seconds),
             native_backend_detail::format_timing_seconds(result.visual_quality_candidate_io_seconds),
@@ -2792,21 +2976,40 @@ class NativeBackend final {
       });
       if (!result.visual_quality_search_trace.empty()) {
         native_backend_detail::log_info_noexcept(logger_, [&] {
-          return std::format("native vq trace: item={:04} {}",
+          return awj::compat::format("native vq trace: item={:04} {}",
                              result.index + 1,
                              result.visual_quality_search_trace);
         });
       }
     }
-    return result;
+    return std::move(result);
   }
 
   EncodeResult encode_with_overrides(const ImageFile& image,
                                      EncodeOverrides overrides,
-                                     std::stop_token stop_token = {}) const {
+                                     awj::compat::stop_token stop_token = {}) const {
+    const auto started = native_backend_detail::Clock::now();
+    auto result = encode_with_overrides_impl(image, std::move(overrides), stop_token);
+    if (result.processed && !result.ok) result.seconds = native_backend_detail::elapsed_seconds(started);
+    return result;
+  }
+
+  EncodeResult encode_with_overrides_impl(const ImageFile& image,
+                                          EncodeOverrides overrides,
+                                          awj::compat::stop_token stop_token) const {
+    const auto started = native_backend_detail::Clock::now();
+    EncodeResult result{};
+    const auto failed = [&](std::string_view message) {
+      // 保留所有已观察阶段，包含栈展开时的作用域退出计时；
+      // 初始化自身可能在路径就绪前失败。
+      result.index = image.index;
+      if (result.input_path.empty()) result.input_path = image.path;
+      result.original_bytes = image.bytes;
+      if (!cancel_if_requested(result, stop_token)) mark_failed(result, std::string{message});
+      return std::move(result);
+    };
     try {
-      const auto started = std::chrono::steady_clock::now();
-      auto result = initialize_result(image);
+      result = initialize_result(image);
 
       if (cancel_if_requested(result, stop_token)) {
         return result;
@@ -2821,7 +3024,8 @@ class NativeBackend final {
         if (exists_ec) {
           result.processed = true;
           result.ok = false;
-          result.message = std::format("无法检查输出路径 {}: {}",
+          result.message = awj::message_format("无法检查输出路径 {}: {}",
+        "Could not check output path {}: {}",
                                        display_path_for_user(result.output_path), exists_ec.message());
           return result;
         }
@@ -2829,8 +3033,58 @@ class NativeBackend final {
           result.processed = true;
           result.ok = true;
           result.skipped = true;
-          result.message = "输出已存在，已跳过。";
+          result.message = awj::message("输出已存在，已跳过。", "Output already exists. Skipped.");
           return result;
+        }
+      }
+
+      if (refresh_cpu_budget() < 1) return failed(awj::message("计算线程预约已取消。", "CPU reservation canceled."));
+
+      if (cfg_.output_format == OutputFormat::avif || cfg_.output_format == OutputFormat::webp) {
+        auto animation_failed = [&](std::string message) -> EncodeResult {
+          if (!cancel_if_requested(result, stop_token)) mark_failed(result, std::move(message));
+          return std::move(result);
+        };
+        result.decode_stage = "animation.probe";
+        auto opened = [&]() -> awj::compat::expected<std::unique_ptr<AnimationReader>, std::string> {
+          native_backend_detail::ScopedStageTimer timer{result.decode_seconds};
+          // 只有尚未进入逐帧解码的 open 可以重试。失败返回已销毁 reader/线程配置，
+          // 扩容始终非阻塞；降 CPU 后重新创建 reader，不令旧配置越过新额度。
+          constexpr int max_attempts = 2 * encoding_defaults::max_automatic_thread_budget + 2;
+          for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            const auto reader_budget = resource_memory_budget(resources_);
+            if (!reader_budget) return awj::compat::unexpected{awj::message("动画每文件内存预算不足。", "Insufficient memory for this animation.")};
+            std::uint64_t required{};
+            auto candidate = open_animation(image.path,
+                resources_.memory_limit_bytes ? reader_budget : 0, stop_token,
+                cfg_.output_format == OutputFormat::webp, per_file_thread_budget(resources_), &required);
+            if (candidate || !required || stop_token.stop_requested()) return candidate;
+            if (required != UINT64_MAX && required > reader_budget && reserve_memory_ &&
+                required <= resources_.memory_limit_bytes && reserve_memory_(required)) {
+              resources_.memory_reservation_bytes = required;
+              result.memory_plan.reserved_peak_bytes = std::max(result.memory_plan.reserved_peak_bytes, required);
+              result.estimated_working_set_bytes = std::max(result.estimated_working_set_bytes, required);
+              continue;
+            }
+            const int current = per_file_thread_budget(resources_);
+            if (!cpu_budget_ || current <= 1) return candidate;
+            if (refresh_cpu_budget(current - 1) < 1)
+              return awj::compat::unexpected{awj::message("计算线程预约已取消，未启动动画解码。", "CPU reservation canceled before animation decoding.")};
+          }
+          return awj::compat::unexpected{awj::message("动画输入的工作集需求持续变化，已停止重试。", "Animation memory requirements kept changing. Stopped retrying.")};
+        }();
+        if (!opened) return animation_failed(opened.error());
+        if (*opened) {
+          auto encoded = encode_opened_animation(std::move(*opened), image, result, overrides, stop_token);
+          if (!encoded) return animation_failed(encoded.error());
+          auto finished = finalize_result(result, std::move(encoded->encoded),
+              ImageDecodeResult{.decoder_id = std::move(encoded->decoder_id)}, false, {}, started, stop_token);
+          if (finished.ok && encoded->zero_delay_adjusted) {
+            finished.message = awj::message("OK；零时长帧已按 GIF 10ms / APNG、WebP 1ms 编码。", "OK. Zero-duration frames use 10 ms in GIF and 1 ms in APNG or WebP.");
+          }
+          if (finished.ok && cfg_.output_format == OutputFormat::avif && encoded->multiple_frames && encoded->speed >= 7)
+            finished.message += awj::message("；速度 7–10 使用实时编码路径（10 对应 AOM CPU 9）", ". Speeds 7–10 use realtime mode (10 maps to AOM CPU 9)");
+          return finished;
         }
       }
 
@@ -2842,23 +3096,45 @@ class NativeBackend final {
         return std::move(*transcode);
       }
 
-      const auto decode_started = native_backend_detail::Clock::now();
-      auto decoded_input = decode_input(image);
-      result.decode_seconds = native_backend_detail::elapsed_seconds(decode_started);
+      DecodeDiagnostics decode_diagnostics;
+      auto decoded_input = [&] {
+        native_backend_detail::ScopedStageTimer timer{result.decode_seconds};
+        return decode_input(image, stop_token, decode_diagnostics);
+      }();
+      native_backend_detail::copy_decode_diagnostics(decode_diagnostics, result);
       if (!decoded_input) {
-        mark_failed(result, decoded_input.error());
+        if (!cancel_if_requested(result, stop_token)) mark_failed(result, decoded_input.error());
         return result;
       }
 
-      if (cancel_if_requested(result, stop_token)) {
+      if (cancel_if_requested(result, stop_token)) return result;
+      if (refresh_cpu_budget() < 1) return failed(awj::message("计算线程预约已取消。", "CPU reservation canceled."));
+
+      auto selected = [&] {
+        native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+        return native_backend_detail::select_output_rendition(decoded_input->decoded, cfg_, stop_token);
+      }();
+      if (!selected) {
+        if (!cancel_if_requested(result, stop_token)) mark_failed(result, selected.error());
+        return result;
+      }
+      if (auto limited = native_backend_detail::apply_image_size_limit(
+              decoded_input->decoded, cfg_, stop_token, resources_, result, reserve_memory_); !limited) {
+        if (!cancel_if_requested(result, stop_token)) mark_failed(result, limited.error());
         return result;
       }
 
-      const auto prepare_started = native_backend_detail::Clock::now();
-      auto prepared = prepare_encoding(image, decoded_input->decoded, std::move(overrides));
-      result.prepare_seconds = native_backend_detail::elapsed_seconds(prepare_started);
+      if (auto pair = native_backend_detail::ensure_gain_map_pair(
+              decoded_input->decoded, cfg_, stop_token, resources_); !pair)
+        return failed(pair.error());
+      if (refresh_cpu_budget() < 1) return failed(awj::message("计算线程预约已取消。", "CPU reservation canceled."));
+      auto prepared = [&] {
+        native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+        return prepare_encoding(image, decoded_input->decoded, std::move(overrides));
+      }();
       if (!prepared) {
         native_backend_detail::copy_settings_diagnostics(prepared.error().settings, result);
+        native_backend_detail::copy_decode_diagnostics(decode_diagnostics, result);
         mark_failed(result, prepared.error().message);
         return result;
       }
@@ -2867,12 +3143,22 @@ class NativeBackend final {
         return result;
       }
 
-      const auto encode_started = native_backend_detail::Clock::now();
-      auto encoded = execute_encode(decoded_input->decoded, prepared->encoder.get(),
-                                    prepared->settings, result.output_path, stop_token);
-      result.encode_seconds = native_backend_detail::elapsed_seconds(encode_started);
+      const auto admitted = [&] {
+        native_backend_detail::ScopedStageTimer timer{result.prepare_seconds};
+        return admit_encoding_memory(result, decoded_input->decoded, prepared->settings, image.bytes);
+      }();
+      if (!admitted) return result;
+      const auto previous_encode_seconds = std::max(0.0, result.encode_seconds);
+      auto encoded = [&] {
+        native_backend_detail::ScopedStageTimer timer{result.encode_seconds};
+        return execute_encode(decoded_input->decoded, prepared->encoder.get(),
+                              prepared->settings, result.output_path, stop_token, result, image.bytes);
+      }();
+      if (encoded && encoded->diagnostics.timing.encode_seconds >= 0.0)
+        encoded->diagnostics.timing.encode_seconds += previous_encode_seconds;
       if (!encoded) {
         native_backend_detail::copy_settings_diagnostics(prepared->settings, result);
+        native_backend_detail::copy_decode_diagnostics(decode_diagnostics, result);
         if (stop_token.stop_requested()) {
           cancel_if_requested(result, stop_token);
         } else {
@@ -2885,22 +3171,122 @@ class NativeBackend final {
         return result;
       }
 
-      return finalize_result(std::move(result), std::move(*encoded), decoded_input->decoded,
+      auto finished = finalize_result(result, std::move(*encoded), decoded_input->decoded,
                              decoded_input->decoder_used_fallback,
                              std::move(prepared->avif_bit_depth_reason), started, stop_token);
+      native_backend_detail::copy_decode_diagnostics(decode_diagnostics, finished);
+      if (finished.ok && cfg_.output_format != OutputFormat::avif) {
+        auto sequence = input_uses_animation_reader(image.path);
+        if (sequence && *sequence) {
+          finished.message += awj::message("；当前输出格式按静态图像处理输入，仅输出首帧", ". Output format supports still images only. Encoded the first frame");
+          logger_.info(finished.message);
+        }
+      }
+      return finished;
     } catch (const std::bad_alloc&) {
-      return failed_encode_result(image, "native backend 单项转换内存不足。");
+      return failed(awj::message("native backend 单项转换内存不足。", "Insufficient memory for conversion."));
     } catch (const std::length_error&) {
-      return failed_encode_result(image, "native backend 单项转换数据超过运行时限制。");
+      return failed(awj::message("native backend 单项转换数据超过运行时限制。", "Conversion data exceeds the runtime limit."));
     } catch (const std::filesystem::filesystem_error&) {
-      return failed_encode_result(image, "native backend 单项转换文件系统访问失败。");
+      return failed(awj::message("native backend 单项转换文件系统访问失败。", "Filesystem error during conversion."));
+    } catch (...) {
+      return failed(awj::message("native backend 单项转换发生未知异常。", "Unexpected conversion error."));
     }
   }
 
  private:
+  bool admit_output_cpu(EncodeResult& result) const {
+    if (refresh_cpu_budget(1) > 0) return true;
+    mark_failed(result, awj::message("计算线程预约已取消，未写出输出。", "CPU reservation canceled before writing."));
+    result.canceled = true;
+    return false;
+  }
+
+  bool admit_encoding_memory(EncodeResult& result, const ImageDecodeResult& decoded,
+                             NativeEncodeSettings& settings, std::uint64_t compressed,
+                             std::uint64_t additional_resident_bytes = 0,
+                             const ImageBuffer* visual_reference = nullptr) const {
+    const bool limited = !cfg_.unlock_memory_limit && resources_.memory_limit_bytes != 0;
+    const auto limit = limited ? (reserve_memory_ ? resources_.memory_limit_bytes : resource_memory_budget(resources_)) : 0;
+    if (refresh_cpu_budget() < 1) {
+      mark_failed(result, awj::message("计算线程预约已取消，未启动编码。", "CPU reservation canceled before encoding."));
+      result.canceled = true;
+      return false;
+    }
+    // 线程相关工作区与 CPU 份额一起精化；扩容失败只尝试降低份额，绝不持图等待内存。
+    const auto cache_budget = limited ? resource_memory_budget(settings.resources) : UINT64_MAX;
+    ImageMemoryEstimate estimate{};
+    bool reserved = false;
+    bool exceeds_limit = false;
+    bool cpu_canceled = false;
+    for (;;) {
+      settings.resources.encoder_threads_per_file = per_file_thread_budget(resources_);
+      settings.resources.global_thread_budget = resources_.global_thread_budget;
+      settings.resources.file_parallelism = 1;
+      estimate = refined_regular_memory(decoded, settings, cfg_, compressed, cache_budget,
+          additional_resident_bytes, visual_reference);
+      exceeds_limit = estimate.bytes == UINT64_MAX || (limited && estimate.bytes > limit);
+      reserved = !exceeds_limit && (!reserve_memory_ || reserve_memory_(estimate.bytes));
+      const int current = per_file_thread_budget(resources_);
+      if (reserved || !cpu_budget_ || cpu_pinned_ || current == 1) break;
+      if (refresh_cpu_budget(current - 1) < 1) { cpu_canceled = true; break; }
+    }
+    const auto previous_peak = result.memory_plan.reserved_peak_bytes;
+    store_memory_estimate(result, estimate);
+    result.memory_plan.reserved_peak_bytes = previous_peak;
+    if (!reserved) {
+      mark_failed(result, cpu_canceled ? awj::message("计算线程预约已取消，未启动编码。", "CPU reservation canceled before encoding.") : exceeds_limit
+          ? awj::message_format("解码后精化预估工作集 {} 超过内存预算 {}，未启动编码。",
+        "Estimated working set {} exceeds memory budget {} after decoding.",
+              format_size(estimate.bytes), format_size(limit))
+          : awj::message("解码后工作集预约不足，已释放当前图像；未持有像素阻塞等待其他任务。", "Insufficient memory after decoding. Released image buffers."));
+      if (cpu_canceled) result.canceled = true;
+      return false;
+    }
+    // 编码与候选搜索同步完成；result 和其预约 guard 均活到所有 codec 调用结束。
+    settings.memory_reservation = [reserve = reserve_memory_, limit, limited, &result](std::uint64_t bytes) {
+      if (bytes == UINT64_MAX || (limited && bytes > limit) || (reserve && !reserve(bytes))) return false;
+      if (limited) result.memory_plan.reserved_peak_bytes = std::max(result.memory_plan.reserved_peak_bytes, bytes);
+      result.estimated_working_set_bytes = std::max(result.estimated_working_set_bytes, bytes);
+      return true;
+    };
+    result.memory_plan.reserved_peak_bytes = limited ? std::max(previous_peak, estimate.bytes) : 0;
+    settings.memory_base_reservation = estimate.bytes;
+    settings.resources.encoder_threads_per_file = per_file_thread_budget(resources_);
+    settings.resources.file_parallelism = 1;
+    settings.resources.memory_limit_bytes = limit;
+    settings.resources.memory_reservation_bytes = limited ? estimate.bytes : 0;
+    settings.resources.geometry_retained_bytes = hdr_cost::add(
+        additional_resident_bytes, estimate.visual_encode_retained_bytes);
+    native_backend_detail::log_info_noexcept(logger_, [&] {
+      return awj::message_format("内存计划 v2: prepared={} source={} conversion={} codec={} output-capacity={} layers={} depth={} chroma={} alpha={}",
+        "Memory plan v2: prepared={} source={} conversion={} codec={} output-capacity={} layers={} depth={} chroma={} alpha={}",
+          estimate.bytes, estimate.source_resident_bytes, estimate.conversion_bytes,
+          estimate.codec_workspace_bytes, estimate.output_capacity_bytes, estimate.layer_retained_bytes,
+          estimate.target_bit_depth, chroma_mode_name(estimate.target_chroma), estimate.target_alpha);
+    });
+    return true;
+  }
+  int refresh_cpu_budget(int demand = -1) const {
+    if (!cpu_budget_ || cpu_pinned_) return per_file_thread_budget(resources_);
+    const int requested = demand < 0 ? resources_.global_thread_budget : demand;
+    const int granted = cpu_budget_(requested);
+    if (requested > 0 && granted > 0) {
+      resources_.encoder_threads_per_file = std::clamp(granted, 1,
+          std::max(1, std::min(requested, resources_.global_thread_budget)));
+      resources_.file_parallelism = 1;
+    }
+    return granted;
+  }
+
   const AppConfig& cfg_;
   FileLogger& logger_;
-  ResourcePlan resources_;
+  mutable ResourcePlan resources_;
+  std::function<bool(std::uint64_t)> reserve_memory_;
+  CpuBudgetCallback cpu_budget_;
+  mutable bool cpu_pinned_{};
+  const awj::compat::expected<encoding_defaults::MemoryPolicy, std::string> memory_policy_;
+  std::optional<std::string> resource_plan_error_;
 };
 
 }  // namespace awj

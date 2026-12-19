@@ -1,0 +1,382 @@
+import { CheckBox, LineEdit, ScrollView, ListView, TextEdit, Button } from "std-widgets.slint";
+import { TaskRow, LargeImageRow, UpdateHistoryRow, ComboOption, SoftComboBox, SoftButton, ParamHint } from "studio_components.slint";
+import { StudioTheme } from "studio_theme.slint";
+
+export component SettingsPage inherits ScrollView {
+    in property <color> accent-strong;
+    in property <bool> dark-mode;
+    in-out property <bool> allow-wic-fallback;
+    in property <bool> shell-menu-injection-supported;
+    in property <bool> menu-operation-active;
+    in-out property <bool> shell-menu-compatibility;
+    callback shell-menu-compatibility-requested();
+    in property <color> combo-bg;
+    in property <color> combo-bg-disabled;
+    in property <color> combo-bg-hover;
+    in property <color> combo-border;
+    in property <color> combo-border-hover;
+    in-out property <int> combo-close-generation;
+    callback combo-popup-finished();
+    callback combo-popup-requested();
+    in property <color> combo-selected-bg;
+    in property <length> control-button-height;
+    in property <length> window-height;
+    in-out property <bool> only-show-changelog-after-update;
+    callback only-show-changelog-after-update-requested(bool);
+    in-out property <int> language-index;
+    in-out property <int> language-preference;
+    callback language-selection-requested(int);
+    in property <length> page-gap;
+    in property <color> panel-bg;
+    in property <color> panel-border;
+    in-out property <bool> running;
+    in-out property <bool> show-update-changelog-enabled;
+    callback show-update-changelog-requested(bool);
+    in property <color> text-body;
+    in property <color> text-muted;
+    in property <color> text-soft;
+    in property <color> text-strong;
+    in-out property <int> theme-index;
+    callback theme-selection-requested(int, length, length);
+    in-out property <int> ui-font-index;
+    in property <[ComboOption]> ui-font-options;
+    in-out property <bool> unlock-memory-limit;
+    in-out property <int> update-channel-index;
+    callback update-channel-selection-requested(int);
+    callback check-update-requested();
+    callback open-url(string);
+    in-out property <bool> update-checking;
+    in-out property <string> update-last-successful-check;
+    in-out property <string> update-status;
+    in-out property <bool> visual-quality-fallback;
+    in-out property <bool> wic-ui-visible;
+
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    viewport-width: root.width;
+    settings-content := VerticalLayout {
+        alignment: start;
+        spacing: root.page-gap;
+
+        Rectangle {
+            height: self.preferred-height;
+            vertical-stretch: 0;
+            border-radius: 8px;
+            background: root.panel-bg;
+            border-color: root.panel-border;
+            border-width: 1px;
+            animate background, border-color { duration: 180ms; easing: ease-out; }
+            VerticalLayout {
+                alignment: start;
+                padding: 24px;
+                spacing: root.page-gap;
+                Text { text: @tr("外观"); color: root.text-strong; font-size: 18px; font-weight: 800; }
+                HorizontalLayout {
+                    spacing: root.page-gap;
+                    Text { text: @tr("主题"); width: root.language-index == 1 ? 110px : 88px; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                    SoftComboBox {
+                        accessible-name: @tr("主题");
+                                viewport-height: root.window-height;
+                        close-generation: root.combo-close-generation;
+                        popup-requested => { root.combo-popup-requested(); }
+                        popup-finished => { root.combo-popup-finished(); }
+                        model: [{ text: @tr("跟随系统"), enabled: true }, { text: @tr("浅色"), enabled: true }, { text: @tr("深色"), enabled: true }];
+                        current-index <=> root.theme-index;
+                        horizontal-stretch: 1;
+                        normal-background: root.combo-bg;
+                        hover-background: root.combo-bg-hover;
+                        disabled-background: root.combo-bg-disabled;
+                        selected-background: root.combo-selected-bg;
+                        normal-border: root.combo-border;
+                        hover-border: root.combo-border-hover;
+                        normal-text: root.text-body;
+                        disabled-text: root.text-soft;
+                        muted-text: root.text-muted;
+                        selected-text: root.accent-strong;
+                        selection-accepted(index, click-x, click-y) => {
+                            root.theme-selection-requested(index, click-x, click-y);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: root.page-gap;
+                    Text { text: @tr("语言"); width: root.language-index == 1 ? 110px : 88px; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                    SoftComboBox {
+                        accessible-name: @tr("语言");
+                        viewport-height: root.window-height;
+                        close-generation: root.combo-close-generation;
+                        popup-requested => { root.combo-popup-requested(); }
+                        popup-finished => { root.combo-popup-finished(); }
+                        // 配置值沿用 0 中文、1 English、2 系统默认，仅调整显示顺序。
+                        model: [{ text: @tr("系统默认"), enabled: true }, { text: "中文", enabled: true }, { text: "English", enabled: true }];
+                        current-index: root.language-preference == 2 ? 0 : root.language-preference + 1;
+                        defer-current-index: true;
+                        horizontal-stretch: 1;
+                        normal-background: root.combo-bg;
+                        hover-background: root.combo-bg-hover;
+                        disabled-background: root.combo-bg-disabled;
+                        selected-background: root.combo-selected-bg;
+                        normal-border: root.combo-border;
+                        hover-border: root.combo-border-hover;
+                        normal-text: root.text-body;
+                        disabled-text: root.text-soft;
+                        muted-text: root.text-muted;
+                        selected-text: root.accent-strong;
+                        // 与主题不同，语言必须回到 C++：字符串表和持久化都在那边。
+                        selection-accepted(index, click-x, click-y) => {
+                            root.language-selection-requested(index == 0 ? 2 : index - 1);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: root.page-gap;
+                    Text { text: @tr("字体"); width: root.language-index == 1 ? 110px : 88px; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                    SoftComboBox {
+                        accessible-name: @tr("字体");
+                        viewport-height: root.window-height;
+                        max-visible-items: 10;
+                        close-generation: root.combo-close-generation;
+                        popup-requested => { root.combo-popup-requested(); }
+                        popup-finished => { root.combo-popup-finished(); }
+                        model: root.ui-font-options;
+                        current-index <=> root.ui-font-index;
+                        enabled: !root.running;
+                        horizontal-stretch: 1;
+                        height: root.control-button-height;
+                        normal-background: root.combo-bg;
+                        hover-background: root.combo-bg-hover;
+                        disabled-background: root.combo-bg-disabled;
+                        selected-background: root.combo-selected-bg;
+                        normal-border: root.combo-border;
+                        hover-border: root.combo-border-hover;
+                        normal-text: root.text-body;
+                        disabled-text: root.text-soft;
+                        muted-text: root.text-muted;
+                        selected-text: root.text-body;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: self.preferred-height;
+            vertical-stretch: 0;
+            border-radius: 8px;
+            background: root.panel-bg;
+            border-color: root.panel-border;
+            border-width: 1px;
+            animate background, border-color { duration: 180ms; easing: ease-out; }
+            VerticalLayout {
+                alignment: start;
+                padding: 24px;
+                spacing: root.page-gap;
+                Text { text: @tr("自动更新"); color: root.text-strong; font-size: 18px; font-weight: 800; }
+                HorizontalLayout {
+                    spacing: root.page-gap;
+                    Text { text: @tr("更新渠道"); width: root.language-index == 1 ? 110px : 88px; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                    SoftComboBox {
+                        accessible-name: @tr("更新渠道");
+                        viewport-height: root.window-height;
+                        close-generation: root.combo-close-generation;
+                        popup-requested => { root.combo-popup-requested(); }
+                        popup-finished => { root.combo-popup-finished(); }
+                        model: [{ text: @tr("仅稳定版"), enabled: true }, { text: @tr("稳定版和 prerelease"), enabled: true }];
+                        current-index <=> root.update-channel-index;
+                        enabled: !root.update-checking;
+                        retain-focus-when-disabled: true;
+                        horizontal-stretch: 1;
+                        normal-background: root.combo-bg;
+                        hover-background: root.combo-bg-hover;
+                        disabled-background: root.combo-bg-disabled;
+                        selected-background: root.combo-selected-bg;
+                        normal-border: root.combo-border;
+                        hover-border: root.combo-border-hover;
+                        normal-text: root.text-body;
+                        disabled-text: root.text-soft;
+                        muted-text: root.text-muted;
+                        selected-text: root.accent-strong;
+                        selection-accepted(index, click-x, click-y) => {
+                            root.update-channel-selection-requested(index);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: root.page-gap;
+                    CheckBox {
+                        text: @tr("显示更新日志");
+                        checked <=> root.show-update-changelog-enabled;
+                        toggled => { root.show-update-changelog-requested(self.checked); }
+                    }
+                    CheckBox {
+                        text: @tr("仅在更新后显示更新日志");
+                        checked <=> root.only-show-changelog-after-update;
+                        toggled => { root.only-show-changelog-after-update-requested(self.checked); }
+                    }
+                    SoftButton {
+                        text: root.update-checking ? @tr("正在检查…") : @tr("检查更新");
+                        accessible-name: @tr("检查更新");
+                        width: root.language-index == 1 ? 144px : 96px;
+                        height: 32px;
+                        dark-mode: root.dark-mode;
+                        enabled: !root.update-checking;
+                        clicked => { root.check-update-requested(); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        Text {
+                            text: root.update-status;
+                            color: root.text-muted;
+                            font-size: 13px;
+                            width: parent.width;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        TouchArea { Tooltip { text: @markdown("\{root.update-status}"); } }
+                    }
+                }
+                Text {
+                    text: @tr("上次成功检查：") + root.update-last-successful-check;
+                    color: root.text-muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        Rectangle {
+            height: self.preferred-height;
+            vertical-stretch: 0;
+            border-radius: 8px;
+            background: root.panel-bg;
+            border-color: root.panel-border;
+            border-width: 1px;
+            animate background, border-color { duration: 180ms; easing: ease-out; }
+            VerticalLayout {
+                alignment: start;
+                padding: 24px;
+                spacing: root.page-gap;
+                Text { text: @tr("高级与实验功能"); color: root.text-strong; font-size: 18px; font-weight: 800; }
+                if root.shell-menu-injection-supported: VerticalLayout {
+                    spacing: 8px;
+                    width: 100%;
+                    height: self.preferred-height;
+                    CheckBox {
+                        text: @tr("兼容性右键菜单");
+                        checked <=> root.shell-menu-compatibility;
+                        enabled: !root.running && !root.menu-operation-active;
+                        toggled => { root.shell-menu-compatibility-requested(); }
+                    }
+                    Text { text: @tr("用于兼容 Directory Opus（DOpus）等第三方资源管理器；使用 Windows 文件资源管理器时无需勾选。"); color: root.text-muted; font-size: 13px; wrap: word-wrap; min-width: 0px; width: 100%; horizontal-stretch: 1; height: self.preferred-height; }
+                    Text { text: @tr("需要管理员权限；AWJ 会自动请求提权，无需以管理员身份启动 AWJ。"); color: root.dark-mode ? #fbbf24 : #947000; font-size: 13px; wrap: word-wrap; min-width: 0px; width: 100%; height: self.preferred-height; }
+                }
+                if root.wic-ui-visible: VerticalLayout {
+                    spacing: 8px;
+                    width: 100%;
+                    height: self.preferred-height;
+                    CheckBox { text: @tr("允许 WIC 兜底"); checked <=> root.allow-wic-fallback; enabled: !root.running; }
+                    Text { text: @tr("开启后，若内置的专业级 Native 解码器（如 libavif, libwebp）加载图片失败，系统将自动尝试使用 Windows WIC（Windows Imaging Component）作为兜底解码路径。"); color: root.text-muted; font-size: 13px; wrap: word-wrap; min-width: 0px; width: 100%; horizontal-stretch: 1; height: self.preferred-height; }
+                }
+                VerticalLayout {
+                    spacing: 8px;
+                    width: 100%;
+                    height: self.preferred-height;
+                    CheckBox { text: @tr("视觉质量未达标时兜底输出"); checked <=> root.visual-quality-fallback; enabled: !root.running; }
+                    Text { text: @tr("填写视觉质量后生效；未填写视觉质量时此选项保持可选，但不会参与本次编码。启用后，visual_quality 搜索没有候选达到目标时仍输出最接近目标的候选；关闭时未达标会失败。"); color: root.text-muted; font-size: 13px; wrap: word-wrap; min-width: 0px; width: 100%; horizontal-stretch: 1; height: self.preferred-height; }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    width: 100%;
+                    height: self.preferred-height;
+                    CheckBox { text: @tr("解除工作集内存预算"); checked <=> root.unlock-memory-limit; enabled: !root.running; }
+                    Text { text: @tr("优先于自动和手动工作集预算，保留手动值；仅当前会话生效，不会写入 AWJ.jsonc 或预设。"); color: root.text-muted; font-size: 13px; wrap: word-wrap; min-width: 0px; width: 100%; horizontal-stretch: 1; height: self.preferred-height; }
+                    Text { text: @tr("警告：图片或工作集过大时可能导致内存耗尽、进程被系统杀死或整机卡死。仅在明确需要处理超大文件时临时开启。"); color: #d13438; font-size: 13px; wrap: word-wrap; font-weight: 700; min-width: 0px; width: 100%; horizontal-stretch: 1; height: self.preferred-height; }
+                }
+
+
+            }
+        }
+
+        Rectangle {
+            height: self.preferred-height;
+            vertical-stretch: 0;
+            border-radius: 8px;
+            background: root.panel-bg;
+            border-color: root.panel-border;
+            border-width: 1px;
+            animate background, border-color { duration: 180ms; easing: ease-out; }
+            VerticalLayout {
+                alignment: start;
+                padding: 24px;
+                spacing: root.page-gap;
+                Text { text: @tr("关于"); color: root.text-strong; font-size: 18px; font-weight: 800; }
+                HorizontalLayout {
+                    spacing: 0px;
+                    github-label := Text {
+                        text: @tr("AWJ的GitHub仓库地址：");
+                        color: root.text-strong;
+                        font-size: 14px;
+                        horizontal-stretch: 0;
+                    }
+                github-link := Text {
+                    text: "https://github.com/Dominic485649/AWJimage";
+                    color: root.dark-mode ? #60a5fa : #0067c0;
+                    font-size: 14px; wrap: word-wrap;
+                    min-width: 0px; horizontal-stretch: 1;
+                    accessible-role: button;
+                    accessible-label: self.text;
+                    accessible-action-default => { root.open-url("https://github.com/Dominic485649/AWJimage"); }
+                    forward-focus: github-focus;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { github-focus.focus(); root.open-url("https://github.com/Dominic485649/AWJimage"); }
+                    }
+                    github-focus := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == "\n" || event.text == " ") {
+                                root.open-url("https://github.com/Dominic485649/AWJimage");
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+                }
+                HorizontalLayout {
+                    spacing: 0px;
+                    qq-label := Text {
+                        text: @tr("问题反馈/Q群交流：");
+                        color: root.text-strong;
+                        font-size: 14px;
+                        horizontal-stretch: 0;
+                    }
+                qq-link := Text {
+                    text: "https://qm.qq.com/q/Wt4Ssh1igi";
+                    color: root.dark-mode ? #60a5fa : #0067c0;
+                    font-size: 14px; wrap: word-wrap;
+                    min-width: 0px; horizontal-stretch: 1;
+                    accessible-role: button;
+                    accessible-label: self.text;
+                    accessible-action-default => { root.open-url("https://qm.qq.com/q/Wt4Ssh1igi"); }
+                    forward-focus: qq-focus;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { qq-focus.focus(); root.open-url("https://qm.qq.com/q/Wt4Ssh1igi"); }
+                    }
+                    qq-focus := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == "\n" || event.text == " ") {
+                                root.open-url("https://qm.qq.com/q/Wt4Ssh1igi");
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}

@@ -1,13 +1,14 @@
 module;
+#include "../compat/stdlib_compat.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,63 @@ import awj.visual_quality;
 export namespace awj {
 
 namespace fs = std::filesystem;
+
+// Automatic chroma follows the original sampling. Gray uses neutral 4:2:0.
+constexpr ChromaMode avif_auto_chroma(PixelFormat source_format) noexcept {
+  switch (source_format) {
+    case PixelFormat::yuv420: return ChromaMode::yuv420;
+    case PixelFormat::yuv422: return ChromaMode::yuv422;
+    case PixelFormat::gray: return ChromaMode::yuv420;
+    default: return ChromaMode::yuv444;
+  }
+}
+
+// Resolve before pixel conversion: source_info retains the decoder's sampling
+// even when the working pixels have already been expanded to RGB(A).
+ChromaMode jpeg_auto_chroma(const ImageBuffer& image) noexcept {
+  const auto source_format = image.source_info ? image.source_info->pixel_format
+                                               : image.pixel_format;
+  switch (source_format) {
+    case PixelFormat::yuv420: return ChromaMode::yuv420;
+    case PixelFormat::yuv422: return ChromaMode::yuv422;
+    case PixelFormat::gray: return ChromaMode::yuv420;
+    default: return ChromaMode::yuv444;
+  }
+}
+
+GainMapDecodeMode gain_map_mode_for_output(OutputFormat format, GainMapMode jpeg_mode) noexcept {
+  if (format == OutputFormat::webp || (format == OutputFormat::jpg && jpeg_mode == GainMapMode::off))
+    return GainMapDecodeMode::sdr_only;
+  return format == OutputFormat::png || jpeg_mode == GainMapMode::off ? GainMapDecodeMode::hdr_only : GainMapDecodeMode::preserve_both;
+}
+
+int rendition_reference_depth(const ImageBuffer& image) noexcept {
+  int depth = image.source_info && image.source_info->bit_depth > 0
+      ? image.source_info->bit_depth : image.bit_depth;
+  if (image.significant_bits)
+    depth = std::min(depth, std::max({image.significant_bits->red,
+        image.significant_bits->green, image.significant_bits->blue}));
+  return depth;
+}
+
+int jxl_auto_bit_depth(int source_depth) noexcept {
+  if (source_depth <= 0 || source_depth > 12) return 16;
+  return source_depth > 10 ? 12 : 10;
+}
+
+awj::compat::expected<int, std::string> resolve_rendition_bit_depth(
+    OutputFormat format, const ImageBuffer& image, bool hdr,
+    std::optional<int> requested = {}) {
+  const int depth = requested.value_or(format == OutputFormat::avif
+      ? (rendition_reference_depth(image) > 10 ? 12 : 10)
+      : format == OutputFormat::jxl ? jxl_auto_bit_depth(rendition_reference_depth(image))
+      : format == OutputFormat::png ? (hdr ? 16 : 8) : 8);
+  const bool supported = format == OutputFormat::avif ? depth == 8 || depth == 10 || depth == 12
+      : format == OutputFormat::jxl ? depth == 8 || depth == 10 || depth == 12 || depth == 14 || depth == 16
+      : format == OutputFormat::png ? depth == 8 || depth == 16 : depth == 8;
+  if (!supported) return awj::compat::unexpected{"目标格式不支持所请求的位深，不能静默忽略或降级。"};
+  return depth;
+}
 
 enum class BackendId {
   native,
@@ -72,11 +130,7 @@ struct AvifEncoderCapability {
   bool supports_avif_grid{};
   std::optional<std::uint32_t> max_single_image_width{};
   std::optional<std::uint32_t> max_single_image_height{};
-  bool experimental{};
   bool enabled{true};
-  bool feature_enabled{true};
-  bool auto_selectable{true};
-  bool auto_alpha_selectable{};
   std::string unavailable_reason{};
   std::string license{};
   int default_speed{};
@@ -92,7 +146,6 @@ struct AvifEncoderSelectionRequest {
   bool must_preserve_alpha{};
   bool visual_quality_search{};
   bool speed_explicit{};
-  bool allow_zenrav1e_alpha{};
   std::uint64_t pixel_count{};
   std::uint32_t width{};
   std::uint32_t height{};
@@ -109,13 +162,16 @@ struct AvifEncoderSelection {
   std::string bit_depth_reason{};
   std::uint64_t pixel_count{};
   int speed{};
-  bool experimental{};
   std::string license{};
   std::string fallback_reason{};
 };
 
 struct EncodeTimingDiagnostics {
   double decode_seconds{-1.0};
+  // 仅计用户请求的几何变换；编码器内部预览层仍归属 encode。
+  // -1 表示未观察，0 表示已确认无变换；worker 数包含调用线程。
+  double resize_seconds{-1.0};
+  int resize_workers{};
   double prepare_seconds{-1.0};
   double encode_seconds{-1.0};
   double avif_rgb_to_yuv_seconds{-1.0};
@@ -133,22 +189,13 @@ struct EncodeTimingDiagnostics {
   double visual_quality_metric_seconds{-1.0};
   int visual_quality_candidate_count{};
   int visual_quality_decode_memory_fallback_count{};
-  int visual_quality_gpu_fallback_count{};
-};
-
-struct SvtAv1HdrSettings {
-  std::optional<int> crf{};
-  int preset{encoding_defaults::default_svtav1hdr_preset};
-  std::string tune{std::string{encoding_defaults::default_svtav1hdr_tune}};
-  int keyint{encoding_defaults::default_svtav1hdr_keyint};
-  bool avif{encoding_defaults::default_svtav1hdr_avif};
-  std::vector<std::wstring> params{};
-  std::optional<int> color_primaries{};
-  std::optional<int> transfer_characteristics{};
-  std::optional<int> matrix_coefficients{};
-  std::optional<int> color_range{};
-  std::wstring mastering_display{};
-  std::wstring content_light{};
+  double base_decode_seconds{-1.0};
+  double auxiliary_decode_seconds{-1.0};
+  double gain_map_render_seconds{-1.0};
+  double gain_map_compute_seconds{-1.0};
+  double color_convert_seconds{-1.0};
+  int gain_map_render_workers{};
+  int gain_map_compute_workers{};
 };
 
 struct EncodeDiagnostics {
@@ -190,16 +237,8 @@ struct EncodeDiagnostics {
   std::string color_metadata_source{};
   std::string color_reason{};
   std::string fallback_reason{};
-  bool encoder_experimental{};
   std::string encoder_license{};
   std::string integration_mode{};
-  std::string svtav1hdr_helper_path{};
-  std::optional<int> svtav1hdr_crf{};
-  std::optional<int> svtav1hdr_preset{};
-  std::string svtav1hdr_tune{};
-  std::optional<int> svtav1hdr_keyint{};
-  std::string svtav1hdr_hdr_metadata{};
-  std::string svtav1hdr_note{};
   int jpegli_progressive_level{
       encoding_defaults::default_jpegli_progressive_level};
   bool jpegli_optimize_huffman{
@@ -207,14 +246,13 @@ struct EncodeDiagnostics {
   bool jpegli_xyb{encoding_defaults::default_jpegli_xyb};
   SpeedMapping speed_mapping{};
   int encoder_threads{};
+  int avif_layer_count{1};
+  std::string avif_layer_trace{};
   std::uint64_t memory_budget_bytes{};
   bool used_decoder_fallback{};
-  bool visual_quality_gpu_requested{};
-  bool visual_quality_gpu_used{};
-  std::string visual_quality_gpu_path{};
-  std::string visual_quality_gpu_fallback_reason{};
   std::string visual_quality_search_trace{};
   EncodeTimingDiagnostics timing{};
+  RenditionDiagnostics rendition{};
 };
 
 struct NativeEncodeSettings {
@@ -226,13 +264,13 @@ struct NativeEncodeSettings {
   std::optional<int> bit_depth{};
   bool bit_depth_explicit{};
   ChromaMode chroma_mode{ChromaMode::auto_keep};
-  AvifColorRepresentation avif_color_representation{
-      AvifColorRepresentation::yuv};
+  ColorRepresentation color_representation{
+      ColorRepresentation::yuv};
   AvifEncoderMode avif_encoder{AvifEncoderMode::automatic};
   AlphaModePolicy alpha_policy{AlphaModePolicy::automatic};
   ChromaMode requested_chroma_mode{ChromaMode::auto_keep};
-  AvifColorRepresentation requested_avif_color_representation{
-      AvifColorRepresentation::yuv};
+  ColorRepresentation requested_color_representation{
+      ColorRepresentation::yuv};
   AvifEncoderMode requested_avif_encoder{AvifEncoderMode::automatic};
   AlphaModePolicy requested_alpha_policy{AlphaModePolicy::automatic};
   std::optional<int> requested_bit_depth{};
@@ -267,17 +305,28 @@ struct NativeEncodeSettings {
   std::string encoder_fallback_reason{};
   bool strip_metadata{};
   bool visual_quality_fallback{};
-  bool visual_quality_gpu{true};
   bool jxl_jpeg_lossless_candidate{};
   bool avif_tune_iq{encoding_defaults::default_avif_tune_iq};
+  AvifAnimationTune avif_animation_tune{AvifAnimationTune::automatic};
+  int avif_animation_keyframe{};
+  AvifLayerConfig avif_layers{};
   int jpegli_progressive_level{2};
   bool jpegli_optimize_huffman{true};
   bool jpegli_xyb{};
-  SvtAv1HdrSettings svtav1hdr{};
+  GainMapMode gain_map{GainMapMode::auto16};
+  bool jpegli_gain_map_samples{};
   ResourcePlan resources{};
+  // 同步编码期间借用调度预约；不进入预设、配置或公开 C ABI。
+  std::function<bool(std::uint64_t)> memory_reservation{};
+  std::uint64_t memory_base_reservation{};
   std::optional<GridPlan> avif_grid_plan{};
   std::span<const std::byte> jxl_rgb8_input{};
   std::span<const std::byte> jpegli_rgb8_input{};
+  std::function<void(std::size_t, std::size_t)> frame_progress{};
+  bool tone_map_to_sdr_pixels{};
+  // 借用同步编码调用所持有的 ImageDecodeResult；候选搜索完成前所有者不得销毁。
+  const GainMapAlternative* gain_map_alternative{};
+  RenditionDiagnostics rendition{};
 };
 
 struct NativeEncodeResult {
@@ -300,11 +349,11 @@ EncodeDiagnostics diagnostics_from_settings(const NativeEncodeSettings& settings
                            .applied_chroma = chroma_mode_name(settings.chroma_mode),
                            .chroma_reason = settings.chroma_reason,
                            .requested_color_representation =
-                               avif_color_representation_name(
-                                   settings.requested_avif_color_representation),
+                               color_representation_name(
+                                   settings.requested_color_representation),
                            .applied_color_representation =
-                               avif_color_representation_name(
-                                   settings.avif_color_representation),
+                               color_representation_name(
+                                   settings.color_representation),
                            .source_bit_depth = settings.source_bit_depth,
                            .requested_bit_depth = settings.requested_bit_depth,
                            .applied_bit_depth = settings.bit_depth,
@@ -337,12 +386,42 @@ EncodeDiagnostics diagnostics_from_settings(const NativeEncodeSettings& settings
                            .jpegli_progressive_level = settings.jpegli_progressive_level,
                            .jpegli_optimize_huffman = settings.jpegli_optimize_huffman,
                            .jpegli_xyb = settings.jpegli_xyb,
-                           .visual_quality_gpu_requested = settings.visual_quality && settings.visual_quality_gpu,
-                           .visual_quality_gpu_path = settings.visual_quality ? (settings.visual_quality_gpu ? "requested" : "cpu-disabled") : "not-requested"};
+                           .memory_budget_bytes = settings.resources.memory_limit_bytes,
+                           .rendition = settings.rendition};
+}
+
+// 同步解码调用的观察结果。即使尚未返回完整像素，也可保留已确认的输入事实。
+// 每个调用独占一个实例；不保存 ICC 载荷，不作为工作像素的色彩解释使用。
+struct DecodeDiagnostics {
+  std::string decoder_id{};
+  std::string stage{};
+  std::optional<ImageSourceInfo> source_info{};
+  bool source_has_icc{};
+  bool source_has_alpha_channel{};
+  AlphaMode source_alpha_mode{AlphaMode::none};
+  bool icc_normalized_to_cicp{};
+  EncodeTimingDiagnostics timing{};
+  int heif_tile_workers{};
+  int heif_codec_threads{};
+};
+
+void capture_decode_source(DecodeDiagnostics& diagnostics, const ImageBuffer& image) {
+  diagnostics.source_info = image.source_info.value_or(
+      ImageSourceInfo{.pixel_format = image.pixel_format, .bit_depth = image.bit_depth});
+  diagnostics.source_has_icc = awj::compat::ranges::any_of(image.metadata, [](const MetadataBlock& block) {
+    return block.kind == MetadataKind::icc;
+  });
+  diagnostics.source_has_alpha_channel = image.alpha_mode != AlphaMode::none;
+  diagnostics.source_alpha_mode = image.alpha_mode;
 }
 
 struct DecodeOptions {
   std::optional<bool> copy_metadata_payloads{};
+  bool native_pixels{};
+  GainMapDecodeMode gain_map_mode{GainMapDecodeMode::hdr_only};
+  // 仅借用到本次同步调用返回，解码器不得留存或跨线程共享。
+  DecodeDiagnostics* diagnostics{};
+  awj::compat::stop_token stop_token{};
 };
 
 class ImageDecoder {
@@ -350,22 +429,24 @@ class ImageDecoder {
   virtual ~ImageDecoder() = default;
   [[nodiscard]] virtual std::string_view id() const noexcept = 0;
   [[nodiscard]] virtual bool can_decode(const fs::path& path) const = 0;
-  virtual std::expected<ImageDecodeResult, std::string> decode(
+  virtual awj::compat::expected<ImageDecodeResult, std::string> decode(
       const fs::path& path) const = 0;
-  virtual std::expected<ImageDecodeResult, std::string> decode_memory(
+  virtual awj::compat::expected<ImageDecodeResult, std::string> decode(
+      const fs::path& path, DecodeOptions) const { return decode(path); }
+  virtual awj::compat::expected<ImageDecodeResult, std::string> decode_memory(
       std::span<const std::byte>, std::string_view,
       DecodeOptions = {}) const {
-    return std::unexpected{"该解码器不支持内存解码。"};
+    return awj::compat::unexpected{"该解码器不支持内存解码。"};
   }
-  virtual std::expected<ImageDimensions, std::string> probe_dimensions(
+  virtual awj::compat::expected<ImageDimensions, std::string> probe_dimensions(
       const fs::path& path) const {
     auto decoded = decode(path);
     if (!decoded) {
-      return std::unexpected{decoded.error()};
+      return awj::compat::unexpected{decoded.error()};
     }
     if (decoded->image.width > std::numeric_limits<std::uint32_t>::max() ||
         decoded->image.height > std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected{"图片尺寸超过内部尺寸表示范围。"};
+      return awj::compat::unexpected{"图片尺寸超过内部尺寸表示范围。"};
     }
     return make_image_dimensions(static_cast<std::uint32_t>(decoded->image.width),
                                  static_cast<std::uint32_t>(decoded->image.height));
@@ -377,26 +458,26 @@ class ImageEncoder {
   virtual ~ImageEncoder() = default;
   [[nodiscard]] virtual std::string_view id() const noexcept = 0;
   [[nodiscard]] virtual CodecCapabilities capabilities() const = 0;
-  virtual std::expected<NativeEncodeResult, std::string> encode(
+  virtual awj::compat::expected<NativeEncodeResult, std::string> encode(
       const ImageBuffer& image,
       const NativeEncodeSettings& settings,
-      std::stop_token stop_token = {}) const = 0;
+      awj::compat::stop_token stop_token = {}) const = 0;
 };
 
 class CodecBackend {
  public:
   virtual ~CodecBackend() = default;
   [[nodiscard]] virtual BackendId backend_id() const noexcept = 0;
-  virtual std::expected<NativeEncodeResult, std::string> convert(
+  virtual awj::compat::expected<NativeEncodeResult, std::string> convert(
       const fs::path& input,
       const NativeEncodeSettings& settings) const = 0;
 };
 
-SpeedMapping map_avif_speed_to_svt_preset(int speed) {
+SpeedMapping map_avif_speed_to_aom_cpu_used(int speed) {
   speed = std::clamp(speed, 0, 10);
   return SpeedMapping{.user_speed = speed,
-                      .codec_value = std::clamp(10 - speed, 0, 10),
-                      .codec_key = "svt:preset"};
+                      .codec_value = speed,
+                      .codec_key = "aom:cpu-used"};
 }
 
 SpeedMapping map_webp_speed_to_method(int speed) {
@@ -423,11 +504,11 @@ SpeedMapping map_speed_for_format(OutputFormat format, int speed) {
       return map_webp_speed_to_method(speed);
     case OutputFormat::jxl:
       return map_jxl_speed_to_effort(speed);
-    case OutputFormat::jpgli:
+    case OutputFormat::jpg:
       return SpeedMapping{.user_speed = -1, .codec_value = -1, .codec_key = ""};
     case OutputFormat::avif:
     default:
-      return map_avif_speed_to_svt_preset(speed);
+      return map_avif_speed_to_aom_cpu_used(speed);
   }
 }
 

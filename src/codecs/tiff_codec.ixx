@@ -1,11 +1,11 @@
 module;
+#include "../compat/stdlib_compat.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <filesystem>
-#include <format>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -48,46 +48,46 @@ TiffPtr open_read(const fs::path& path) {
 #endif
 }
 
-std::expected<void, std::string> check_input_file_size(const fs::path& path) {
+awj::compat::expected<void, std::string> check_input_file_size(const fs::path& path) {
   std::error_code ec;
   const auto file_size = fs::file_size(path, ec);
   if (ec) {
-    return std::unexpected{std::format("读取 TIFF 文件大小失败: {}；系统错误：{}",
+    return awj::compat::unexpected{awj::compat::format("读取 TIFF 文件大小失败: {}；系统错误：{}",
                                        display_path_for_user(path), ec.message())};
   }
   if (file_size > static_cast<std::uintmax_t>(encoding_defaults::effective_max_input_file_bytes())) {
-    return std::unexpected{std::format("TIFF 文件超过当前输入上限: {}",
+    return awj::compat::unexpected{awj::compat::format("TIFF 文件超过当前输入上限: {}",
                                        display_path_for_user(path))};
   }
   return {};
 }
 
-std::expected<void, std::string> check_decoded_rgba_size(std::size_t byte_count) {
+awj::compat::expected<void, std::string> check_decoded_rgba_size(std::size_t byte_count) {
   if (static_cast<std::uint64_t>(byte_count) > encoding_defaults::effective_max_input_file_bytes()) {
-    return std::unexpected{"TIFF 解码 RGBA buffer 超过当前运行时上限。"};
+    return awj::compat::unexpected{"TIFF 解码 RGBA buffer 超过当前运行时上限。"};
   }
   return {};
 }
 
-std::expected<std::vector<std::byte>, std::string> copy_metadata_payload(
+awj::compat::expected<std::vector<std::byte>, std::string> copy_metadata_payload(
     const void* data,
     std::size_t size,
     std::string_view context) {
   if (data == nullptr || size == 0) {
     return std::vector<std::byte>{};
   }
-  if (size > encoding_defaults::codec_metadata_max_bytes) {
-    return std::unexpected{std::format("{} 超过 64 MiB 上限。", context)};
+  if (size > encoding_defaults::effective_codec_metadata_max_bytes()) {
+    return awj::compat::unexpected{awj::compat::format("{} 超过 当前运行时上限。", context)};
   }
   auto bytes = decoder_common::make_byte_buffer(size, context);
   if (!bytes) {
-    return std::unexpected{bytes.error()};
+    return awj::compat::unexpected{bytes.error()};
   }
-  std::ranges::copy_n(static_cast<const std::byte*>(data), size, bytes->begin());
+  awj::compat::ranges::copy_n(static_cast<const std::byte*>(data), size, bytes->begin());
   return std::move(*bytes);
 }
 
-std::expected<std::vector<std::byte>, std::string> copy_icc_profile(TIFF* tiff) {
+awj::compat::expected<std::vector<std::byte>, std::string> copy_icc_profile(TIFF* tiff) {
   std::uint32_t profile_size = 0;
   void* profile = nullptr;
   if (TIFFGetField(tiff, TIFFTAG_ICCPROFILE, &profile_size, &profile) != 1 ||
@@ -97,7 +97,7 @@ std::expected<std::vector<std::byte>, std::string> copy_icc_profile(TIFF* tiff) 
   return copy_metadata_payload(profile, profile_size, "TIFF ICC profile");
 }
 
-std::expected<std::vector<std::byte>, std::string> copy_xmp_metadata(TIFF* tiff) {
+awj::compat::expected<std::vector<std::byte>, std::string> copy_xmp_metadata(TIFF* tiff) {
   std::uint32_t xmp_size = 0;
   void* xmp = nullptr;
   if (TIFFGetField(tiff, TIFFTAG_XMLPACKET, &xmp_size, &xmp) != 1 ||
@@ -163,47 +163,62 @@ class TiffImageDecoder final : public ImageDecoder {
     return decoder_common::extension_is_one_of(path, extensions);
   }
 
-  std::expected<ImageDimensions, std::string> probe_dimensions(
+  awj::compat::expected<ImageDimensions, std::string> probe_dimensions(
       const fs::path& path) const override {
     try {
       if (auto file_size = tiff_detail::check_input_file_size(path); !file_size) {
-        return std::unexpected{file_size.error()};
+        return awj::compat::unexpected{file_size.error()};
       }
       tiff_detail::TiffPtr tiff{tiff_detail::open_read(path)};
       if (!tiff) {
-        return std::unexpected{std::format("打开 TIFF 失败: {}", display_path_for_user(path))};
+        return awj::compat::unexpected{awj::compat::format("打开 TIFF 失败: {}", display_path_for_user(path))};
       }
       std::uint32_t width = 0;
       std::uint32_t height = 0;
       if (TIFFGetField(tiff.get(), TIFFTAG_IMAGEWIDTH, &width) != 1 ||
           TIFFGetField(tiff.get(), TIFFTAG_IMAGELENGTH, &height) != 1) {
-        return std::unexpected{std::format("TIFF 尺寸无效: {}", display_path_for_user(path))};
+        return awj::compat::unexpected{awj::compat::format("TIFF 尺寸无效: {}", display_path_for_user(path))};
       }
-      return decoder_common::make_image_dimensions_checked(width, height, "TIFF");
+      auto dimensions = decoder_common::make_image_dimensions_checked(width, height, "TIFF");
+      if (!dimensions) return dimensions;
+      std::uint16_t bits{}, extras{}, *extra_types = nullptr;
+      TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_BITSPERSAMPLE, &bits);
+      if (TIFFGetField(tiff.get(), TIFFTAG_EXTRASAMPLES, &extras, &extra_types) == 1 && extra_types)
+        for (std::uint16_t i = 0; i < extras; ++i)
+          dimensions->source_has_alpha |= extra_types[i] == EXTRASAMPLE_ASSOCALPHA || extra_types[i] == EXTRASAMPLE_UNASSALPHA;
+      dimensions->source_bit_depth = bits;
+      std::uint32_t icc_size{};
+      void* icc_data = nullptr;
+      const bool has_icc = TIFFGetField(tiff.get(), TIFFTAG_ICCPROFILE, &icc_size, &icc_data) == 1 && icc_size && icc_data;
+      if (bits <= 8 && !has_icc) dimensions->source_dynamic_range = ImageDynamicRangeHint::sdr;
+      // 现有 libtiff 路径物化为 RGBA8；高位深和带 ICC 的未知动态范围仍保守处理。
+      const auto pixels = static_cast<std::uint64_t>(width) * height;
+      dimensions->decoded_storage_bytes = pixels > UINT64_MAX / 4 ? UINT64_MAX : pixels * 4;
+      return dimensions;
     } catch (const std::bad_alloc&) {
-      return std::unexpected{"TIFF 尺寸探测内存不足。"};
+      return awj::compat::unexpected{"TIFF 尺寸探测内存不足。"};
     } catch (const std::length_error&) {
-      return std::unexpected{"TIFF 尺寸探测数据超过运行时限制。"};
+      return awj::compat::unexpected{"TIFF 尺寸探测数据超过运行时限制。"};
     } catch (const std::filesystem::filesystem_error&) {
-      return std::unexpected{"TIFF 尺寸探测文件系统访问失败。"};
+      return awj::compat::unexpected{"TIFF 尺寸探测文件系统访问失败。"};
     }
   }
 
-  std::expected<ImageDecodeResult, std::string> decode(const fs::path& path) const override {
+  awj::compat::expected<ImageDecodeResult, std::string> decode(const fs::path& path) const override {
     try {
       if (auto file_size = tiff_detail::check_input_file_size(path); !file_size) {
-        return std::unexpected{file_size.error()};
+        return awj::compat::unexpected{file_size.error()};
       }
       tiff_detail::TiffPtr tiff{tiff_detail::open_read(path)};
       if (!tiff) {
-        return std::unexpected{std::format("打开 TIFF 失败: {}", display_path_for_user(path))};
+        return awj::compat::unexpected{awj::compat::format("打开 TIFF 失败: {}", display_path_for_user(path))};
       }
       std::uint32_t width = 0;
       std::uint32_t height = 0;
       if (TIFFGetField(tiff.get(), TIFFTAG_IMAGEWIDTH, &width) != 1 ||
           TIFFGetField(tiff.get(), TIFFTAG_IMAGELENGTH, &height) != 1 ||
           width == 0 || height == 0) {
-        return std::unexpected{std::format("TIFF 尺寸无效: {}", display_path_for_user(path))};
+        return awj::compat::unexpected{awj::compat::format("TIFF 尺寸无效: {}", display_path_for_user(path))};
       }
 
       bool source_has_alpha = false;
@@ -223,32 +238,32 @@ class TiffImageDecoder final : public ImageDecoder {
 
       const auto stride = decoder_common::checked_rgba_stride(width, "TIFF decoder");
       if (!stride) {
-        return std::unexpected{stride.error()};
+        return awj::compat::unexpected{stride.error()};
       }
       const auto byte_count = decoder_common::checked_image_bytes(*stride, height, "TIFF decoder");
       if (!byte_count) {
-        return std::unexpected{byte_count.error()};
+        return awj::compat::unexpected{byte_count.error()};
       }
 
       if (auto decoded_size = tiff_detail::check_decoded_rgba_size(*byte_count); !decoded_size) {
-        return std::unexpected{decoded_size.error()};
+        return awj::compat::unexpected{decoded_size.error()};
       }
 
       auto rgba = decoder_common::make_byte_buffer(*byte_count, "TIFF decoder");
       if (!rgba) {
-        return std::unexpected{rgba.error()};
+        return awj::compat::unexpected{rgba.error()};
       }
       if constexpr (std::endian::native == std::endian::little) {
         if (TIFFReadRGBAImageOriented(tiff.get(), width, height,
                                       reinterpret_cast<std::uint32_t*>(rgba->data()),
                                       ORIENTATION_TOPLEFT, 0) == 0) {
-          return std::unexpected{std::format("TIFF 解码失败: {}", display_path_for_user(path))};
+          return awj::compat::unexpected{awj::compat::format("TIFF 解码失败: {}", display_path_for_user(path))};
         }
       } else {
         const auto pixel_count = *byte_count / sizeof(std::uint32_t);
         std::vector<std::uint32_t> raster(pixel_count);
         if (TIFFReadRGBAImageOriented(tiff.get(), width, height, raster.data(), ORIENTATION_TOPLEFT, 0) == 0) {
-          return std::unexpected{std::format("TIFF 解码失败: {}", display_path_for_user(path))};
+          return awj::compat::unexpected{awj::compat::format("TIFF 解码失败: {}", display_path_for_user(path))};
         }
         for (std::size_t i = 0; i < pixel_count; ++i) {
           const auto pixel = raster[i];
@@ -261,11 +276,11 @@ class TiffImageDecoder final : public ImageDecoder {
 
       auto icc_profile = tiff_detail::copy_icc_profile(tiff.get());
       if (!icc_profile) {
-        return std::unexpected{icc_profile.error()};
+        return awj::compat::unexpected{icc_profile.error()};
       }
       auto xmp_metadata = tiff_detail::copy_xmp_metadata(tiff.get());
       if (!xmp_metadata) {
-        return std::unexpected{xmp_metadata.error()};
+        return awj::compat::unexpected{xmp_metadata.error()};
       }
 
       auto image = decoder_common::make_rgba_image(
@@ -273,7 +288,7 @@ class TiffImageDecoder final : public ImageDecoder {
           source_has_alpha ? AlphaMode::straight : AlphaMode::none, "TIFF decoder",
           source_info);
       if (!image) {
-        return std::unexpected{image.error()};
+        return awj::compat::unexpected{image.error()};
       }
       if (!icc_profile->empty()) {
         image->metadata.push_back(MetadataBlock{.kind = MetadataKind::icc,
@@ -285,11 +300,11 @@ class TiffImageDecoder final : public ImageDecoder {
       }
       return ImageDecodeResult{.image = std::move(*image), .decoder_id = "libtiff"};
     } catch (const std::bad_alloc&) {
-      return std::unexpected{"TIFF 解码内存不足。"};
+      return awj::compat::unexpected{"TIFF 解码内存不足。"};
     } catch (const std::length_error&) {
-      return std::unexpected{"TIFF 解码数据超过运行时限制。"};
+      return awj::compat::unexpected{"TIFF 解码数据超过运行时限制。"};
     } catch (const std::filesystem::filesystem_error&) {
-      return std::unexpected{"TIFF 解码文件系统访问失败。"};
+      return awj::compat::unexpected{"TIFF 解码文件系统访问失败。"};
     }
   }
 };

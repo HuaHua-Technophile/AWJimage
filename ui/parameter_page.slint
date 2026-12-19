@@ -1,0 +1,697 @@
+import { CheckBox, LineEdit, ScrollView, ListView, TextEdit, Button, SpinBox } from "std-widgets.slint";
+import { TaskRow, LargeImageRow, UpdateHistoryRow, ComboOption, SoftComboBox, SoftButton, ParamHint } from "studio_components.slint";
+import { StudioTheme } from "studio_theme.slint";
+
+export component ParameterForm inherits VerticalLayout {
+    in property <length> available-width;
+    in-out property <int> alpha-policy-index;
+    in-out property <int> color-representation-index;
+    in-out property <int> avif-encoder-index;
+    in property <[ComboOption]> avif-encoder-options;
+    in-out property <string> bit-depth-text;
+    in-out property <int> chroma-index;
+    in property <color> combo-bg;
+    in property <color> combo-bg-disabled;
+    in property <color> combo-bg-hover;
+    in property <color> combo-border;
+    in property <color> combo-border-hover;
+    in-out property <int> combo-close-generation;
+    callback combo-popup-finished();
+    callback combo-popup-requested();
+    in property <color> combo-selected-bg;
+    in property <bool> dark-mode;
+    in-out property <int> format-index;
+    in property <length> window-height;
+    in property <color> hint-blue;
+    in property <color> hint-cyan;
+    in property <color> hint-green;
+    in property <color> hint-orange;
+    in property <color> hint-red;
+    in property <color> hint-violet;
+    in-out property <bool> jpegli-optimize-huffman;
+    in-out property <int> jpegli-progressive-index;
+    in-out property <int> gainmap-index;
+    in-out property <bool> jxl-jpeg-lossless;
+    in-out property <string> max-height-text;
+    in-out property <string> max-long-edge-text;
+    in-out property <string> max-short-edge-text;
+    in-out property <string> scale-percent-text;
+    in-out property <string> max-width-text;
+    in-out property <string> memory-limit-text;
+    in property <bool> unlock-memory-limit;
+    callback open-preset-editor();
+    callback open-preset-delete-confirmation();
+    callback install-context-menu-requested();
+    callback remove-context-menu-requested();
+    callback context-menu-warning-clicked();
+    in property <string> context-menu-warning;
+    in property <bool> shell-menu-injection-supported;
+    in property <color> panel-bg;
+    in property <color> panel-border;
+    in property <length> parameter-control-height;
+    in property <length> parameter-control-width;
+    in property <string> parameter-preset-description;
+    in-out property <int> parameter-preset-index;
+    in property <[ComboOption]> parameter-preset-options;
+    callback parameter-preset-selected(int);
+    in-out property <string> quality-text;
+    in-out property <bool> running;
+    in-out property <int> size-limit-index;
+    in-out property <string> speed-text;
+    in property <color> text-body;
+    in property <color> text-muted;
+    in property <color> text-soft;
+    in property <color> text-strong;
+    in-out property <string> threads-text;
+    in-out property <string> visual-quality-text;
+    in property <bool> full-menu-parameters: false;
+    in property <bool> wic-ui-visible: true;
+    in-out property <bool> menu-strip-metadata;
+    in-out property <bool> menu-allow-wic-fallback;
+    in-out property <bool> menu-close-on-finish;
+    in-out property <bool> menu-install-avif-png-command;
+    callback png-suffix-toggled(bool);
+
+    in property <bool> menu-mode: false;
+    property <bool> menu-actions-visible: root.menu-mode || root.shell-menu-injection-supported;
+    property <bool> menu-options-visible: root.menu-mode || (root.shell-menu-injection-supported && root.parameter-preset-index > 1);
+    property <bool> has-size-dimensions: !root.max-width-text.is-empty || !root.max-height-text.is-empty
+        || !root.max-long-edge-text.is-empty || !root.max-short-edge-text.is-empty;
+    // 旧配置若同时残留两类值，仍允许清空尺寸，避免所有输入都被锁死。
+    property <bool> dimension-inputs-enabled: !root.running && (root.size-limit-index != 4
+        || root.scale-percent-text.is-empty || root.has-size-dimensions);
+    property <bool> percent-input-enabled: !root.running && (root.size-limit-index != 4 || !root.has-size-dimensions);
+    property <length> install-button-width: install-label.preferred-width + 24px;
+    property <length> remove-button-width: remove-label.preferred-width + 24px;
+    property <length> warning-width: root.context-menu-warning.is-empty ? 0px : 160px;
+    property <length> action-toolbar-width: root.install-button-width + root.remove-button-width + 10px + (root.warning-width > 0px ? root.warning-width + 10px : 0px);
+    property <length> preset-toolbar-width: root.parameter-control-width + 212px;
+    // These filtered rows share stable stored values: 0 auto, 1 444, 2 422,
+    // 3 420, 4 400. No disabled/blank stand-ins for unsupported sampling.
+    property <bool> forced-avif-identity: root.format-index == 0 && root.color-representation-index == 2;
+    property <[int]> chroma-selection-values: root.forced-avif-identity ? [0, 1]
+        : root.format-index == 3 ? [0, 1, 2, 3] : [0, 1, 2, 3, 4];
+    property <[ComboOption]> chroma-options: root.forced-avif-identity
+        ? [{ text: @tr("自动"), enabled: true }, { text: "444", enabled: true }]
+        : root.format-index == 3
+            ? [{ text: @tr("自动"), enabled: true }, { text: "444", enabled: true }, { text: "422", enabled: true }, { text: "420", enabled: true }]
+            : [{ text: @tr("自动"), enabled: true }, { text: "444", enabled: true }, { text: "422", enabled: true }, { text: "420", enabled: true }, { text: "400", enabled: true }];
+    changed size-limit-index => {
+        if root.size-limit-index == 4 && root.has-size-dimensions { root.scale-percent-text = ""; }
+    }
+
+    changed color-representation-index => {
+        if root.forced-avif-identity && (root.chroma-index < 0 || root.chroma-index > 1) {
+            root.chroma-index = 0;
+        }
+    }
+    changed jpegli-progressive-index => {
+        if root.jpegli-progressive-index > 0 { root.jpegli-optimize-huffman = true; }
+    }
+    spacing: 10px;
+    toolbar := Rectangle {
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        install-label := Text { text: @tr("安装右键菜单"); font-size: 13px; font-weight: 500; }
+        remove-label := Text { text: @tr("移除右键菜单"); font-size: 13px; font-weight: 500; }
+    }
+
+        horizontal-stretch: 1;
+        property <bool> single-row: !root.menu-actions-visible || self.width >= root.action-toolbar-width + root.preset-toolbar-width + 10px;
+        height: self.single-row ? 40px : 86px;
+        background: transparent;
+        if root.menu-actions-visible: HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: root.action-toolbar-width;
+            height: 40px;
+            spacing: 10px;
+            SoftButton { dark-mode: root.dark-mode; text: @tr("安装右键菜单"); variant: "outline"; enabled: !root.running && root.parameter-preset-index > 0; width: root.install-button-width; height: 40px; clicked => { root.install-context-menu-requested(); } }
+            SoftButton { dark-mode: root.dark-mode; text: @tr("移除右键菜单"); variant: "danger"; enabled: !root.running && root.parameter-preset-index > 0; width: root.remove-button-width; height: 40px; clicked => { root.remove-context-menu-requested(); } }
+            if !root.context-menu-warning.is-empty: SoftButton {
+                width: root.warning-width;
+                height: 40px;
+                dark-mode: root.dark-mode;
+                variant: "warning";
+                text: root.context-menu-warning;
+                hover-help-text: root.context-menu-warning;
+                enabled: !root.running;
+                clicked => { root.context-menu-warning-clicked(); }
+            }
+        }
+        HorizontalLayout {
+            x: parent.width - root.preset-toolbar-width;
+            y: toolbar.single-row ? 2px : 50px;
+            width: root.preset-toolbar-width;
+            height: 36px;
+            spacing: 10px;
+            parameter-preset := SoftComboBox {
+            accessible-name: @tr("参数预设");
+            viewport-height: root.window-height;
+            close-generation: root.combo-close-generation;
+            popup-requested => { root.combo-popup-requested(); }
+            popup-finished => { root.combo-popup-finished(); }
+            model: root.parameter-preset-options;
+            current-index <=> root.parameter-preset-index;
+            enabled: !root.running;
+            width: root.parameter-control-width;
+            height: 36px;
+            normal-background: root.combo-bg;
+            hover-background: root.combo-bg-hover;
+            disabled-background: root.combo-bg-disabled;
+            selected-background: root.combo-selected-bg;
+            normal-border: root.combo-border;
+            hover-border: root.combo-border-hover;
+            normal-text: root.text-body;
+            disabled-text: root.text-soft;
+            muted-text: root.text-muted;
+            selected-text: root.text-body;
+            hover-help-text: root.parameter-preset-description;
+            hover-help-always: true;
+            selection-accepted(index, click-x, click-y) => {
+                root.parameter-preset-selected(index);
+            }
+        }
+            SoftButton {
+            dark-mode: root.dark-mode;
+            text: @tr("保存预设");
+            variant: "action";
+            width: 96px;
+            height: 36px;
+            enabled: !root.running;
+            clicked => { root.open-preset-editor(); }
+        }
+            SoftButton {
+            dark-mode: root.dark-mode;
+            text: @tr("删除预设");
+            variant: "danger";
+            width: 96px;
+            height: 36px;
+            enabled: !root.running && root.parameter-preset-index > 1;
+            clicked => { root.open-preset-delete-confirmation(); }
+            }
+        }
+    }
+    Text { text: @tr("常用参数"); color: root.text-strong; font-size: 15px; font-weight: 800; height: 30px; vertical-alignment: center; }
+    HorizontalLayout {
+        min-height: 64px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("编辑格式"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        SoftComboBox { accessible-name: @tr("编辑格式"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: "AVIF", enabled: true }, { text: "WebP", enabled: true }, { text: "JXL", enabled: true }, { text: "JPG", enabled: true }, { text: "PNG", enabled: true }]; current-index <=> root.format-index; enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.text-body; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("首选 AVIF");
+            lead-color: root.hint-orange;
+            accent: @tr("极高压缩率 · 支持 HDR · 最高 12-bit");
+            accent-color: root.hint-blue;
+            detail: @tr("AWJ 针对 AVIF 做了大量实测与调参，压缩率高，代价是编码较慢。如果设备打不开 AVIF，建议优先更新看图软件。WebP 编码快、兼容性好，适合作为第二选择，但只有 8-bit。JXL 更现代，能无损转封装 JPEG 并支持 HDR，压缩率通常略逊于 AVIF。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    HorizontalLayout {
+        min-height: 78px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("质量"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        LineEdit { accessible-label: @tr("质量"); text <=> root.quality-text; placeholder-text: "1-100"; enabled: !root.running && ((root.menu-mode && !root.full-menu-parameters) || root.format-index == 4 || root.visual-quality-text.is-empty); width: root.parameter-control-width; opacity: !((root.menu-mode && !root.full-menu-parameters) || root.format-index == 4 || root.visual-quality-text.is-empty) ? 0.56 : 1.0; height: root.parameter-control-height; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: root.format-index == 3 ? @tr("1–100，越大质量越高。JPG 始终有损")
+                : root.format-index == 2 ? @tr("1–100，越大质量越高。RGB(A) 在 100 时无损")
+                : @tr("1–100，越大质量越高。100 为无损");
+            lead-color: root.hint-violet;
+            detail: @tr("质量越高，文件通常越大。不同格式的质量刻度不能直接比较。建议从各自的默认值开始，AVIF 70、WebP 95、JXL 85、JPG 90、PNG 100。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if (!root.menu-mode || root.full-menu-parameters) && root.format-index != 4: HorizontalLayout {
+        min-height: 64px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("视觉质量"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        LineEdit { accessible-label: @tr("视觉质量"); text <=> root.visual-quality-text; placeholder-text: "1-100"; enabled: !root.running; opacity: root.format-index == 4 ? 0.56 : 1.0; width: root.parameter-control-width; height: root.parameter-control-height; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("建议留空");
+            lead-color: root.hint-red;
+            detail: @tr("留空时由普通质量参数直接控制。若确实需要启用视觉质量搜索，建议从 50 左右开始；填写后会对同一张图反复编码，并用 GMSD / MS-SSIM 搜索目标画质，耗时会显著增加。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 0 || root.format-index == 1 || root.format-index == 2: HorizontalLayout {
+        min-height: 56px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("速度"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        LineEdit { accessible-label: @tr("速度"); text <=> root.speed-text; placeholder-text: @tr("默认/可选0-10"); enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("0-10，越大越快");
+            lead-color: root.hint-green;
+            detail: @tr("默认值兼顾编码时间和文件大小。同一质量下，调低速度通常能减小文件，批量转换时可调高速度以节省时间。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if !root.menu-mode || root.full-menu-parameters: Text { text: @tr("资源限制"); height: 30px; color: root.text-strong; font-size: 15px; font-weight: 800; vertical-alignment: center; }
+
+    if !root.menu-mode || root.full-menu-parameters: HorizontalLayout {
+        min-height: 64px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("线程"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        LineEdit { accessible-label: @tr("线程"); text <=> root.threads-text; placeholder-text: ""; enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("留空=自动");
+            lead-color: root.hint-blue;
+            detail: @tr("填写所有任务共用的线程上限。自动模式会为其他程序预留线程，12 个及以上逻辑核心预留 4 个，5–11 个预留 2 个，2–4 个预留 1 个。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if !root.menu-mode || root.full-menu-parameters: HorizontalLayout {
+        min-height: 64px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("内存"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        LineEdit { accessible-label: @tr("内存限制"); text <=> root.memory-limit-text; placeholder-text: @tr("例如 4（单位 GiB）"); input-type: number; enabled: !root.running && !root.unlock-memory-limit; width: root.parameter-control-width; height: root.parameter-control-height; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: root.unlock-memory-limit ? @tr("当前会话已解除预算") : @tr("留空 = 自动");
+            lead-color: root.hint-cyan;
+            accent: root.unlock-memory-limit
+                ? (root.menu-mode ? @tr("新会话沿用菜单预算") : @tr("保留手动值"))
+                : @tr("min(总内存 80%, 可用 50%)");
+            accent-color: root.hint-blue;
+            detail: @tr("自动模式根据可用内存安排并行任务。手动输入以 GiB 为单位，实际内存占用可能超过预算。设置中解除预算只对当前会话生效。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    HorizontalLayout {
+        min-height: 56px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("尺寸限制"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        SoftComboBox { accessible-name: @tr("图片尺寸限制"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: @tr("自动"), enabled: true }, { text: @tr("无限制"), enabled: true }, { text: @tr("手动放大"), enabled: true }, { text: @tr("手动缩小"), enabled: true }, { text: @tr("固定长／宽"), enabled: true }]; current-index <=> root.size-limit-index; enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.text-body; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: root.size-limit-index == 1 ? @tr("无限制")
+                : root.size-limit-index == 2 ? @tr("取已填条件的最大倍率")
+                : root.size-limit-index == 3 ? @tr("取已填条件的最小倍率")
+                : root.size-limit-index == 4 ? @tr("尺寸与比例二选一") : @tr("自动按格式限制边长");
+            lead-color: root.hint-cyan;
+            detail: @tr("缩放使用 Spline36。手动模式可组合宽、高、长边、短边和比例。固定模式下，填写尺寸会等比缩放并居中补边，只填比例则按比例缩放。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.size-limit-index >= 2 && root.available-width >= 690px: HorizontalLayout {
+        height: 48px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("尺寸参数"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        LineEdit { accessible-label: @tr("宽度"); text <=> root.max-width-text; placeholder-text: @tr("宽度"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+        LineEdit { accessible-label: @tr("高度"); text <=> root.max-height-text; placeholder-text: @tr("高度"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+        LineEdit { accessible-label: @tr("长边"); text <=> root.max-long-edge-text; placeholder-text: @tr("长边"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+        LineEdit { accessible-label: @tr("短边"); text <=> root.max-short-edge-text; placeholder-text: @tr("短边"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+        HorizontalLayout {
+            width: 100px;
+            height: root.parameter-control-height;
+            spacing: 4px;
+            LineEdit { accessible-label: @tr("缩放比例"); text <=> root.scale-percent-text; placeholder-text: @tr("比例"); input-type: text; enabled: root.percent-input-enabled; opacity: self.enabled ? 1.0 : 0.56; horizontal-stretch: 1; height: root.parameter-control-height; }
+            Text { text: "%"; width: 14px; color: root.text-body; font-size: 14px; vertical-alignment: center; horizontal-alignment: center; }
+        }
+        Rectangle { horizontal-stretch: 1; background: transparent; }
+    }
+
+    if root.size-limit-index >= 2 && root.available-width < 690px: VerticalLayout {
+        min-height: 96px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: 44px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+            Text { text: @tr("尺寸参数"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+            LineEdit { accessible-label: @tr("宽度"); text <=> root.max-width-text; placeholder-text: @tr("宽度"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+            LineEdit { accessible-label: @tr("高度"); text <=> root.max-height-text; placeholder-text: @tr("高度"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+        }
+        HorizontalLayout {
+            height: 44px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+            Rectangle { width: 88px; background: transparent; }
+            LineEdit { accessible-label: @tr("长边"); text <=> root.max-long-edge-text; placeholder-text: @tr("长边"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+            LineEdit { accessible-label: @tr("短边"); text <=> root.max-short-edge-text; placeholder-text: @tr("短边"); input-type: number; enabled: root.dimension-inputs-enabled; opacity: self.enabled ? 1.0 : 0.56; width: 100px; height: root.parameter-control-height; }
+            HorizontalLayout {
+                width: 100px;
+                height: root.parameter-control-height;
+                spacing: 4px;
+                LineEdit { accessible-label: @tr("缩放比例"); text <=> root.scale-percent-text; placeholder-text: @tr("比例"); input-type: text; enabled: root.percent-input-enabled; opacity: self.enabled ? 1.0 : 0.56; horizontal-stretch: 1; height: root.parameter-control-height; }
+                Text { text: "%"; width: 14px; color: root.text-body; font-size: 14px; vertical-alignment: center; horizontal-alignment: center; }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+        }
+    }
+
+    if root.format-index == 2: HorizontalLayout {
+        min-height: 56px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: "JXL"; width: 88px; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        CheckBox { text: @tr("JPG无损转换"); checked <=> root.jxl-jpeg-lossless; enabled: !root.running; width: root.parameter-control-width; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("可逆转封装");
+            lead-color: root.hint-blue;
+            detail: @tr("位深选择 8bit 并保留元数据时，符合条件的 JPG 可直接转为 JXL，之后可还原原始 JPG 文件。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 0 || root.format-index == 2 || root.format-index == 3 || root.format-index == 4: Text { text: @tr("格式高级选项"); height: 30px; color: root.text-strong; font-size: 15px; font-weight: 800; vertical-alignment: center; }
+
+    if root.format-index == 0 || root.format-index == 2 || root.format-index == 4: HorizontalLayout {
+        min-height: 64px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("位深"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        SoftComboBox { accessible-name: @tr("位深"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: root.format-index == 4 ? [{ text: @tr("自动"), enabled: true }, { text: "8bit", enabled: true }, { text: "16bit", enabled: true }]
+                : root.format-index == 2 ? [{ text: @tr("自动"), enabled: true }, { text: "10bit", enabled: true }, { text: "12bit", enabled: true }, { text: "8bit", enabled: true }, { text: "14bit", enabled: true }, { text: "16bit", enabled: true }]
+                : [{ text: @tr("自动"), enabled: true }, { text: "10bit", enabled: true }, { text: "12bit", enabled: true }, { text: "8bit", enabled: true }];
+            current-index: root.bit-depth-text == "" ? 0 : root.format-index == 4
+                ? (root.bit-depth-text == "8" ? 1 : 2)
+                : root.bit-depth-text == "10" ? 1 : root.bit-depth-text == "12" ? 2
+                : root.bit-depth-text == "8" ? 3 : root.bit-depth-text == "14" ? 4 : 5;
+            defer-current-index: true;
+            selection-accepted(index, click-x, click-y) => {
+                root.bit-depth-text = index == 0 ? "" : root.format-index == 4 ? (index == 1 ? "8" : "16")
+                    : index == 1 ? "10" : index == 2 ? "12" : index == 3 ? "8" : index == 4 ? "14" : "16";
+            }
+            enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.text-body; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: root.format-index == 4 ? @tr("SDR 8 / HDR 16-bit") : root.format-index == 2 ? @tr("按源 10 / 12 / 16-bit") : @tr("建议选择10bit");
+            lead-color: root.hint-orange;
+            detail: root.format-index == 4 ? @tr("PNG 兼容性优先：SDR 默认 8-bit，HDR 默认 16-bit。可显式填写 8/16；SDR 16-bit 可能影响兼容性。")
+                : root.format-index == 2 ? @tr("自动按源图精度选择 10、12 或 16bit，16bit 源图保留 16bit。手动选择较低位深会减少可用的色阶。")
+                : @tr("自动按源图精度选择 10 或 12bit。10bit 有助于减少渐变色带，需要兼容较旧设备时可选 8bit。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 0 || root.format-index == 2 || root.format-index == 3: HorizontalLayout {
+        min-height: 64px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("颜色表示"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        SoftComboBox { accessible-name: @tr("颜色表示"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: root.format-index == 2 ? "XYB" : "YUV", enabled: true }, { text: @tr("跟随源"), enabled: true }, { text: root.format-index == 3 ? "XYB" : "RGB(A)", enabled: true }]; current-index <=> root.color-representation-index; enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.text-body; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: root.format-index == 2 ? @tr("默认 XYB") : @tr("默认 YUV");
+            lead-color: root.hint-blue;
+            detail: (root.format-index == 0 ? @tr("YUV 可调整色度采样。RGB(A) 保留完整的颜色分辨率，适合文字和细线。")
+                : root.format-index == 2 ? @tr("XYB 适合压缩照片。RGB(A) 直接编码颜色通道，适合需要无损保存的图像。")
+                : @tr("YUV 兼容性好。XYB 按人眼对颜色的敏感度分配精度，查看时需要软件支持 ICC 色彩管理。")) + " " + @tr("选择“跟随源”时，若源图的颜色表示不受支持，则使用默认值。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 0 || root.format-index == 3: HorizontalLayout {
+        min-height: 64px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("色度采样"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        chroma-combo := SoftComboBox {
+            accessible-name: @tr("色度采样");
+            viewport-height: root.window-height;
+            close-generation: root.combo-close-generation;
+            popup-requested => { root.combo-popup-requested(); }
+            popup-finished => { root.combo-popup-finished(); }
+            model: root.chroma-options;
+            current-index: root.chroma-index >= 0 && root.chroma-index < root.chroma-selection-values.length ? root.chroma-index : 0;
+            defer-current-index: true;
+            selection-accepted(index, click-x, click-y) => { root.chroma-index = root.chroma-selection-values[index]; }
+            enabled: !root.running;
+            width: root.parameter-control-width;
+            height: root.parameter-control-height;
+            normal-background: root.combo-bg;
+            hover-background: root.combo-bg-hover;
+            disabled-background: root.combo-bg-disabled;
+            selected-background: root.combo-selected-bg;
+            normal-border: root.combo-border;
+            hover-border: root.combo-border-hover;
+            normal-text: root.text-body;
+            disabled-text: root.text-soft;
+            muted-text: root.text-muted;
+            selected-text: root.text-body;
+        }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: root.forced-avif-identity ? @tr("RGB(A) 使用 444")
+                : root.format-index == 3 && root.color-representation-index == 2 ? @tr("自动仅降低 B 分量的分辨率")
+                : @tr("自动保留源采样");
+            lead-color: root.hint-blue;
+            detail: root.forced-avif-identity ? @tr("每个像素都保留完整的颜色信息。可切换到 YUV 选择其他采样方式。")
+                : root.format-index == 3 && root.color-representation-index == 2 ? @tr("选择 444 可保留三个分量的完整分辨率，文件通常更大。")
+                : @tr("444 保留完整色彩细节，适合文字和截图。422 将水平色度分辨率减半，420 将水平和垂直色度分辨率都减半，适合照片。灰度源自动使用 420，U 和 V 均为中性值。")
+                    + (root.format-index == 0 ? " " + @tr("400 输出灰度图，可保留透明通道。") : "");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 3: HorizontalLayout {
+        min-height: 48px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("渐进"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        SoftComboBox { accessible-name: @tr("JPG 渐进级别"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: @tr("关闭"), enabled: true }, { text: @tr("普通"), enabled: true }, { text: @tr("更细"), enabled: true }]; current-index <=> root.jpegli-progressive-index; enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.text-body; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("逐步显示图像");
+            lead-color: root.hint-blue;
+            detail: @tr("加载时先显示整张预览，再逐步补充细节。选择“更细”可增加显示阶段。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 3 && root.jpegli-progressive-index == 0: HorizontalLayout {
+        min-height: 48px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("哈夫曼"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        CheckBox { text: @tr("优化哈夫曼表"); checked <=> root.jpegli-optimize-huffman; enabled: !root.running; width: root.parameter-control-width; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("减小文件体积");
+            lead-color: root.hint-blue;
+            detail: @tr("根据图像内容优化编码表，通常能减小文件，不改变画质。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 0 || root.format-index == 2 || root.format-index == 3: HorizontalLayout {
+        min-height: 56px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("HDR增益图"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        SoftComboBox { accessible-name: @tr("HDR增益图"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: @tr("关闭"), enabled: true }, { text: @tr("自动 · 1/16"), enabled: true }, { text: @tr("自动 · 1/4"), enabled: true }, { text: @tr("自动 · 全尺寸"), enabled: true }, { text: @tr("强制 · 1/16"), enabled: true }, { text: @tr("强制 · 1/4"), enabled: true }, { text: @tr("强制 · 全尺寸"), enabled: true }]; current-index <=> root.gainmap-index; enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.text-body; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("自动 · 1/16 为默认值");
+            lead-color: root.hint-blue;
+            detail: (root.format-index == 3 ? @tr("自动为 HDR 输入生成 SDR 底图和增益图。关闭后只输出 SDR。强制模式遇到纯 SDR 输入会报错。")
+                : @tr("自动保留源图已有的 HDR 和 SDR 两种呈现。关闭后优先保留 HDR。强制模式为单层 HDR 补充 SDR，纯 SDR 输入会报错。"))
+                + " " + @tr("1/16 表示宽高各为主图的 1/4。较大的增益图通常能保留更多局部细节，也会增大文件。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.format-index == 0: HorizontalLayout {
+        min-height: 56px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Text { text: @tr("透明通道"); width: 88px; wrap: word-wrap; color: root.text-body; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        SoftComboBox { accessible-name: @tr("透明通道"); viewport-height: root.window-height; close-generation: root.combo-close-generation; popup-requested => { root.combo-popup-requested(); } popup-finished => { root.combo-popup-finished(); } model: [{ text: @tr("强制开启"), enabled: true }, { text: @tr("自动"), enabled: true }, { text: @tr("关闭"), enabled: true }]; current-index <=> root.alpha-policy-index; enabled: !root.running; width: root.parameter-control-width; height: root.parameter-control-height; normal-background: root.combo-bg; hover-background: root.combo-bg-hover; disabled-background: root.combo-bg-disabled; selected-background: root.combo-selected-bg; normal-border: root.combo-border; hover-border: root.combo-border-hover; normal-text: root.text-body; disabled-text: root.text-soft; muted-text: root.text-muted; selected-text: root.text-body; }
+        ParamHint {
+            horizontal-stretch: 1;
+            lead: @tr("自动 = 源真的用到才保留");
+            lead-color: root.hint-orange;
+            detail: @tr("源没有 alpha，或者 alpha 全不透明，都会去掉这一层。保留时 alpha 与颜色用同一个质量值压缩；编码器不支持有损 alpha 时，只有 alpha 退回无损，颜色仍按质量压缩。");
+            detail-color: root.text-muted;
+        }
+    }
+
+    if root.menu-options-visible: Text { text: @tr("右键菜单选项"); height: 30px; color: root.text-strong; font-size: 15px; font-weight: 800; vertical-alignment: center; }
+    if root.menu-options-visible: HorizontalLayout {
+        spacing: 10px;
+        CheckBox { text: @tr("移除元数据"); checked <=> root.menu-strip-metadata; enabled: !root.running; }
+        if root.wic-ui-visible: CheckBox { text: @tr("允许 WIC 兜底"); checked <=> root.menu-allow-wic-fallback; enabled: !root.running; }
+        CheckBox { text: @tr("完成后关闭窗口"); checked <=> root.menu-close-on-finish; enabled: !root.running; }
+        Rectangle { horizontal-stretch: 1; background: transparent; }
+    }
+    if root.menu-options-visible && root.format-index == 0: HorizontalLayout {
+        height: 40px;
+        CheckBox { text: @tr("额外添加 .png 后缀"); checked <=> root.menu-install-avif-png-command; enabled: !root.running; toggled => { root.png-suffix-toggled(self.checked); } }
+        Rectangle { horizontal-stretch: 1; background: transparent; }
+    }
+
+}
+
+export component ParameterPage inherits Rectangle {
+    in-out property <int> alpha-policy-index;
+    in-out property <int> color-representation-index;
+    in-out property <int> avif-encoder-index;
+    in property <[ComboOption]> avif-encoder-options;
+    in-out property <string> bit-depth-text;
+    in-out property <int> chroma-index;
+    in property <color> combo-bg;
+    in property <color> combo-bg-disabled;
+    in property <color> combo-bg-hover;
+    in property <color> combo-border;
+    in property <color> combo-border-hover;
+    in-out property <int> combo-close-generation;
+    callback combo-popup-finished();
+    callback combo-popup-requested();
+    in property <color> combo-selected-bg;
+    in property <bool> dark-mode;
+    in-out property <int> format-index;
+    in property <length> window-height;
+    in property <color> hint-blue;
+    in property <color> hint-cyan;
+    in property <color> hint-green;
+    in property <color> hint-orange;
+    in property <color> hint-red;
+    in property <color> hint-violet;
+    in-out property <bool> jpegli-optimize-huffman;
+    in-out property <int> jpegli-progressive-index;
+    in-out property <int> gainmap-index;
+    in-out property <bool> jxl-jpeg-lossless;
+    in-out property <string> max-height-text;
+    in-out property <string> max-long-edge-text;
+    in-out property <string> max-short-edge-text;
+    in-out property <string> scale-percent-text;
+    in-out property <string> max-width-text;
+    in-out property <string> memory-limit-text;
+    in property <bool> unlock-memory-limit;
+    callback open-preset-editor();
+    callback open-preset-delete-confirmation();
+    callback install-context-menu-requested();
+    callback remove-context-menu-requested();
+    callback context-menu-warning-clicked();
+    in property <string> context-menu-warning;
+    in property <bool> shell-menu-injection-supported;
+    in property <color> panel-bg;
+    in property <color> panel-border;
+    in property <length> parameter-control-height;
+    in property <length> parameter-control-width;
+    in property <string> parameter-preset-description;
+    in-out property <int> parameter-preset-index;
+    in property <[ComboOption]> parameter-preset-options;
+    callback parameter-preset-selected(int);
+    in-out property <string> quality-text;
+    in-out property <bool> running;
+    in-out property <int> size-limit-index;
+    in-out property <string> speed-text;
+    in property <color> text-body;
+    in property <color> text-muted;
+    in property <color> text-soft;
+    in property <color> text-strong;
+    in-out property <string> threads-text;
+    in-out property <string> visual-quality-text;
+    in property <bool> wic-ui-visible: true;
+    in-out property <bool> menu-strip-metadata;
+    in-out property <bool> menu-allow-wic-fallback;
+    in-out property <bool> menu-close-on-finish;
+    in-out property <bool> menu-install-avif-png-command;
+    callback png-suffix-toggled(bool);
+
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    border-radius: 8px;
+    clip: true;
+    background: root.panel-bg;
+    border-color: root.panel-border;
+    border-width: 1px;
+    ScrollView {
+        viewport-width: parent.width - 16px;
+        ParameterForm {
+            available-width: root.width;
+            padding: 16px;
+            alpha-policy-index <=> root.alpha-policy-index;
+            color-representation-index <=> root.color-representation-index;
+            avif-encoder-index <=> root.avif-encoder-index;
+            avif-encoder-options : root.avif-encoder-options;
+            bit-depth-text <=> root.bit-depth-text;
+            chroma-index <=> root.chroma-index;
+            combo-bg : root.combo-bg;
+            combo-bg-disabled : root.combo-bg-disabled;
+            combo-bg-hover : root.combo-bg-hover;
+            combo-border : root.combo-border;
+            combo-border-hover : root.combo-border-hover;
+            combo-close-generation <=> root.combo-close-generation;
+            combo-selected-bg : root.combo-selected-bg;
+            dark-mode : root.dark-mode;
+            format-index <=> root.format-index;
+            window-height : root.window-height;
+            hint-blue : root.hint-blue;
+            hint-cyan : root.hint-cyan;
+            hint-green : root.hint-green;
+            hint-orange : root.hint-orange;
+            hint-red : root.hint-red;
+            hint-violet : root.hint-violet;
+            jpegli-optimize-huffman <=> root.jpegli-optimize-huffman;
+            jpegli-progressive-index <=> root.jpegli-progressive-index;
+            gainmap-index <=> root.gainmap-index;
+            jxl-jpeg-lossless <=> root.jxl-jpeg-lossless;
+            max-height-text <=> root.max-height-text;
+            max-long-edge-text <=> root.max-long-edge-text;
+            max-short-edge-text <=> root.max-short-edge-text;
+            scale-percent-text <=> root.scale-percent-text;
+            max-width-text <=> root.max-width-text;
+            memory-limit-text <=> root.memory-limit-text;
+            unlock-memory-limit: root.unlock-memory-limit;
+            panel-bg : root.panel-bg;
+            panel-border : root.panel-border;
+            parameter-control-height : root.parameter-control-height;
+            parameter-control-width : root.parameter-control-width;
+            parameter-preset-description : root.parameter-preset-description;
+            parameter-preset-index <=> root.parameter-preset-index;
+            parameter-preset-options : root.parameter-preset-options;
+            quality-text <=> root.quality-text;
+            running <=> root.running;
+            size-limit-index <=> root.size-limit-index;
+            speed-text <=> root.speed-text;
+            text-body : root.text-body;
+            text-muted : root.text-muted;
+            text-soft : root.text-soft;
+            text-strong : root.text-strong;
+            threads-text <=> root.threads-text;
+            visual-quality-text <=> root.visual-quality-text;
+            wic-ui-visible: root.wic-ui-visible;
+            menu-strip-metadata <=> root.menu-strip-metadata;
+            menu-allow-wic-fallback <=> root.menu-allow-wic-fallback;
+            menu-close-on-finish <=> root.menu-close-on-finish;
+            menu-install-avif-png-command <=> root.menu-install-avif-png-command;
+            png-suffix-toggled(checked) => { root.png-suffix-toggled(checked); }
+            combo-popup-finished() => { root.combo-popup-finished(); }
+            combo-popup-requested() => { root.combo-popup-requested(); }
+            open-preset-editor() => { root.open-preset-editor(); }
+            open-preset-delete-confirmation() => { root.open-preset-delete-confirmation(); }
+            install-context-menu-requested() => { root.install-context-menu-requested(); }
+            remove-context-menu-requested() => { root.remove-context-menu-requested(); }
+            context-menu-warning-clicked() => { root.context-menu-warning-clicked(); }
+            context-menu-warning: root.context-menu-warning;
+            shell-menu-injection-supported: root.shell-menu-injection-supported;
+            parameter-preset-selected(a0) => { root.parameter-preset-selected(a0); }
+        }
+    }
+}
